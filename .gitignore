@@ -66,3 +66,6 @@ web-build/
 
 # Backup files created by sed -i.bak etc — never track, may contain secrets from .env backups
 *.bak
+
+# Nested repo: the N&N Bank Entry Android app has its own git history
+/bank-details-app/
