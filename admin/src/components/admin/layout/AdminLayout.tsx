@@ -2,6 +2,7 @@ import { ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } 
 import { useLocation } from 'react-router-dom';
 import AdminSidebar from './AdminSidebar';
 import AdminHeader from './AdminHeader';
+import ContingencyBanner from '../ContingencyBanner';
 import { usePageTitle } from '../../../routes/routeMeta';
 import { cn } from '../../../utils/cn';
 
@@ -130,6 +131,8 @@ const AdminLayout = ({ children }: AdminLayoutProps) => {
 
       <div className={cn('flex min-w-0 flex-1 flex-col', railCollapsed ? 'md:pl-16' : 'md:pl-60')}>
         <AdminHeader onToggleSidebar={toggleSidebar} sidebarExpanded={sidebarExpanded} sidebarId={SIDEBAR_ID} />
+        {/* Emergency shutdown: hidden unless one is being armed, counting down or on. */}
+        <ContingencyBanner />
 
         <main ref={mainRef} className="flex-1 overflow-y-auto">
           <div className="mx-auto w-full max-w-[1400px] px-6 py-6">{children}</div>

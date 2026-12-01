@@ -1,5 +1,7 @@
 import { Router } from 'express';
+import multer from 'multer';
 import { requireAdmin, requirePermission } from '../middleware/adminAuth.middleware.js';
+import { MAX_DOC_SIZE_BYTES } from '../utils/verificationDocuments.js';
 import {
   getStoreVerificationDocuments,
   reviewStoreVerificationDocument,
@@ -9,13 +11,20 @@ import {
   notifyStoreApproved,
   listProfileChangeRequests,
   reviewProfileChangeRequest,
+  adminSaveStoreVerificationDocument,
+  adminSaveStoreBillingInfo,
 } from '../controllers/adminStores.controller.js';
 
 const router = Router();
+// Auth runs before multer on the upload routes, so an unauthenticated upload is refused before its body is parsed.
+const docUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: MAX_DOC_SIZE_BYTES } });
 
 router.get('/stores/:id/verification-documents', requireAdmin, requirePermission('store_verification.view'), getStoreVerificationDocuments);
 router.get('/stores/:id/billing-info', requireAdmin, requirePermission('store_verification.view'), getStoreBillingInfo);
 router.patch('/stores/:id/verification-documents/:docType', requireAdmin, requirePermission('store_verification.edit'), reviewStoreVerificationDocument);
+// KeepCheck app: an admin adds or replaces a store's documents and payout details on its behalf.
+router.post('/stores/:id/verification-documents/:docType', requireAdmin, requirePermission('store_verification.edit'), docUpload.single('file'), adminSaveStoreVerificationDocument);
+router.post('/stores/:id/billing-info', requireAdmin, requirePermission('profile_change_requests.edit'), docUpload.single('file'), adminSaveStoreBillingInfo);
 router.get('/stores/:id/images', requireAdmin, requirePermission('store_verification.view'), getStoreImages);
 router.patch('/stores/:id/images/:imageId', requireAdmin, requirePermission('store_verification.edit'), reviewStoreImage);
 router.post('/stores/:id/notify-approved', requireAdmin, requirePermission('store_verification.edit'), notifyStoreApproved);

@@ -1,3 +1,4 @@
+import { isShutdownActive } from '../services/contingency.service.js';
 import { Request, Response, NextFunction } from 'express';
 import crypto from 'crypto';
 import { supabaseAdmin } from '../config/database.js';
@@ -647,6 +648,10 @@ export class DeliveryPartnerController {
 
       if (is_online && !(await requireApprovedRider(req.riderId!))) {
         return res.status(403).json({ error: 'Your account is not yet approved by admin.' });
+      }
+      // Emergency shutdown: riders stay offline until an admin presses Master Reset.
+      if (is_online && (await isShutdownActive())) {
+        return res.status(503).json({ error: 'Near & Now is temporarily closed, so you cannot go online right now. Please try again later.', code: 'PLATFORM_SHUTDOWN' });
       }
 
       const { error } = await supabaseAdmin

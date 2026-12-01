@@ -75,6 +75,7 @@ const ROLE_PERMISSIONS: Record<Admin['role'], string[]> = {
     'activity_log.view',
     'support_messages.*',
     'security_log.view',
+    'contingency.*',
     'reviews.*'
   ],
   manager: [

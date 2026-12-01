@@ -2,12 +2,24 @@ import { Request, Response } from 'express';
 import { supabaseAdmin } from '../config/database.js';
 import { notificationService } from '../services/notification.service.js';
 import {
+  ALLOWED_DOC_MIME_TYPES,
+  DOC_LABELS,
   DOC_TYPES,
+  MAX_DOC_SIZE_BYTES,
   SIGNED_URL_TTL_SECONDS,
   VERIFICATION_DOCS_BUCKET,
+  docNumberErrorMessage,
+  formatFileSize,
   isDocType,
+  validateDocNumber,
 } from '../utils/verificationDocuments.js';
-import { suspendStoreIfApprovedAndGetName } from './storeOwner.controller.js';
+import { fileMatchesDeclaredExt } from '../utils/fileSignature.js';
+import {
+  ACCOUNT_HOLDER_PATTERN,
+  IFSC_PATTERN,
+  UPI_ID_PATTERN,
+  suspendStoreIfApprovedAndGetName,
+} from './storeOwner.controller.js';
 import { sendError } from '../utils/httpError.js';
 import { selectStoreBillingRow } from '../utils/storeBilling.js';
 import { gstinHint, isValidGstin } from '../utils/gstin.js';
@@ -563,5 +575,241 @@ export async function notifyStoreApproved(req: Request, res: Response) {
     res.json({ success: true });
   } catch (error) {
     return sendError(res, 'adminStores.notifyStoreApproved', 'Could not send the approval notification', error, undefined, { success: false });
+  }
+}
+
+type UploadedFile = { buffer: Buffer; mimetype: string; size: number };
+
+/** Validates an uploaded document file; returns its extension, or the reason it is refused. */
+function checkUploadedDoc(file: UploadedFile): { ext: string } | { error: string } {
+  const ext = ALLOWED_DOC_MIME_TYPES[file.mimetype];
+  if (!ext) return { error: 'Unsupported file type — use a JPG, PNG or WebP photo, or a PDF' };
+  if (!fileMatchesDeclaredExt(file.buffer, ext)) return { error: 'File content does not match its declared type' };
+  if (file.size > MAX_DOC_SIZE_BYTES) return { error: `File exceeds ${MAX_DOC_SIZE_BYTES / (1024 * 1024)}MB limit` };
+  return { ext };
+}
+
+/** Best-effort row in audit_logs (shown on the admin panel's Security log), same shape admin.controller.ts writes. */
+async function logAdminActivity(req: Request, action: string, resourceId: string, details: Record<string, unknown>) {
+  try {
+    const { error } = await supabaseAdmin.from('audit_logs').insert({
+      admin_id: req.adminId,
+      action,
+      resource_type: 'store',
+      resource_id: resourceId,
+      status: 'success',
+      new_values: details,
+    });
+    if (error) console.error('audit log write failed (non-blocking):', error);
+  } catch (err) {
+    console.error('audit log write failed (non-blocking):', err);
+  }
+}
+
+/**
+ * An admin adds or replaces one of a store's verification documents on the
+ * store's behalf (KeepCheck app: papers collected in person). Same storage
+ * path and row as the shopkeeper's own upload (storeOwner.saveVerificationDocument),
+ * with two differences:
+ *   - it never suspends an approved store: the admin is the reviewer, and is
+ *     looking at the paper;
+ *   - `approve=true` records the document as approved by this admin in the
+ *     same step. Without it the document lands as 'pending' like any upload.
+ * Multipart: `file` (optional), `number` (optional), `approve` ("true").
+ */
+export async function adminSaveStoreVerificationDocument(req: Request, res: Response) {
+  const where = 'adminStores.adminSaveStoreVerificationDocument';
+  try {
+    const { id: storeId, docType } = req.params;
+    if (!isDocType(docType)) {
+      return res.status(400).json({ success: false, error: 'Invalid document type' });
+    }
+    const number = typeof req.body?.number === 'string' ? req.body.number.trim().toUpperCase().replace(/\s+/g, docType === 'trade' ? ' ' : '') : '';
+    const approve = String(req.body?.approve ?? '') === 'true';
+    const file = (req as Request & { file?: UploadedFile }).file;
+
+    if (!number && !file) {
+      return res.status(400).json({ success: false, error: 'Provide a document number and/or a file' });
+    }
+    if (number && !validateDocNumber(docType, number)) {
+      return res.status(400).json({ success: false, error: docNumberErrorMessage(docType) });
+    }
+
+    const { data: store } = await supabaseAdmin.from('stores').select('name').eq('id', storeId).is('deleted_at', null).maybeSingle();
+    if (!store) return res.status(404).json({ success: false, error: 'Store not found' });
+
+    const { data: existing } = await supabaseAdmin
+      .from('store_verification_documents')
+      .select('number, storage_path, file_size, status, approved_at, approved_by')
+      .eq('store_id', storeId)
+      .eq('doc_type', docType)
+      .maybeSingle();
+
+    let storagePath: string | undefined;
+    if (file) {
+      const checked = checkUploadedDoc(file);
+      if ('error' in checked) return res.status(400).json({ success: false, error: checked.error });
+      storagePath = `${storeId}/${docType}.${checked.ext}`;
+      const { error: uploadError } = await supabaseAdmin.storage
+        .from(VERIFICATION_DOCS_BUCKET)
+        .upload(storagePath, file.buffer, { contentType: file.mimetype, upsert: true });
+      if (uploadError) {
+        return sendError(res, where, 'Could not save the document file', uploadError, undefined, { success: false });
+      }
+      // A re-upload in another format lands at another path; drop the old object.
+      if (existing?.storage_path && existing.storage_path !== storagePath) {
+        const { error: removeError } = await supabaseAdmin.storage.from(VERIFICATION_DOCS_BUCKET).remove([existing.storage_path]);
+        if (removeError) console.error('adminSaveStoreVerificationDocument old-file cleanup error:', removeError);
+      }
+    }
+
+    const finalNumber = number || existing?.number || null;
+    const finalPath = storagePath || existing?.storage_path || null;
+    if (approve && !finalPath) {
+      return res.status(400).json({ success: false, error: 'Add the document photo before approving it' });
+    }
+    if (approve && docType === 'gst' && !isValidGstin(String(finalNumber ?? ''))) {
+      return res.status(400).json({ success: false, error: `The GSTIN fails the GSTIN check (${gstinHint(String(finalNumber ?? '')) ?? 'invalid'}).` });
+    }
+
+    const now = new Date().toISOString();
+    const { data, error } = await supabaseAdmin
+      .from('store_verification_documents')
+      .upsert(
+        {
+          store_id: storeId,
+          doc_type: docType,
+          number: finalNumber,
+          storage_path: finalPath,
+          file_size: file ? formatFileSize(file.size) : existing?.file_size ?? null,
+          status: approve ? 'approved' : 'pending',
+          rejection_reason: null,
+          reviewed_by: approve ? req.adminId : null,
+          reviewed_at: approve ? now : null,
+          approved_at: approve ? now : existing?.approved_at ?? null,
+          approved_by: approve ? req.adminId : existing?.approved_by ?? null,
+          uploaded_at: file ? now : undefined,
+          updated_at: now,
+        },
+        { onConflict: 'store_id,doc_type' }
+      )
+      .select()
+      .single();
+    if (error) {
+      return sendError(res, where, 'Could not save the verification document', error, undefined, { success: false });
+    }
+
+    await logAdminActivity(req, approve ? 'STORE_DOCUMENT_UPLOADED_AND_APPROVED' : 'STORE_DOCUMENT_UPLOADED', storeId, {
+      store_name: store.name,
+      doc_type: docType,
+      label: DOC_LABELS[docType],
+      replaced_file: Boolean(file && existing?.storage_path),
+      number_changed: Boolean(number && number !== (existing?.number ?? '')),
+    });
+
+    let url: string | null = null;
+    if (data?.storage_path) {
+      const { data: signed } = await supabaseAdmin.storage.from(VERIFICATION_DOCS_BUCKET).createSignedUrl(data.storage_path, SIGNED_URL_TTL_SECONDS);
+      url = signed?.signedUrl ?? null;
+    }
+    res.json({ success: true, document: { ...data, url } });
+  } catch (error) {
+    return sendError(res, where, 'Could not save the document', error, undefined, { success: false });
+  }
+}
+
+/**
+ * An admin sets a store's payout details directly: bank account, IFSC,
+ * branch, holder name, UPI ID and the passbook / cancelled-cheque photo.
+ * The shopkeeper's own route (storeOwner.saveBillingInfo) only files a change
+ * request for an admin to approve; this is that admin, entering the papers
+ * collected in person, so it writes `stores` at once and logs who did it.
+ * Only the fields sent are changed. An empty `payout_upi_id` clears it; the
+ * bank fields cannot be blanked here (payouts read them).
+ * Multipart: bank_account_number, bank_ifsc_code, bank_branch_name,
+ * bank_account_holder_name, payout_upi_id, `file` (passbook or cheque).
+ */
+export async function adminSaveStoreBillingInfo(req: Request, res: Response) {
+  const where = 'adminStores.adminSaveStoreBillingInfo';
+  try {
+    const { id: storeId } = req.params;
+    const text = (key: string): string | undefined =>
+      typeof req.body?.[key] === 'string' ? (req.body[key] as string).trim() : undefined;
+
+    const accountNumber = text('bank_account_number')?.replace(/\s+/g, '');
+    const ifsc = text('bank_ifsc_code')?.toUpperCase().replace(/\s+/g, '');
+    const branch = text('bank_branch_name');
+    const holder = text('bank_account_holder_name')?.replace(/\s+/g, ' ');
+    const upi = text('payout_upi_id')?.toLowerCase().replace(/\s+/g, '');
+    const file = (req as Request & { file?: UploadedFile }).file;
+
+    if (accountNumber && !/^[0-9]{6,20}$/.test(accountNumber)) {
+      return res.status(400).json({ success: false, error: 'Bank account number must be 6-20 digits' });
+    }
+    if (ifsc && !IFSC_PATTERN.test(ifsc)) {
+      return res.status(400).json({ success: false, error: 'Invalid IFSC code — expected format e.g. SBIN0001234' });
+    }
+    if (holder && !ACCOUNT_HOLDER_PATTERN.test(holder)) {
+      return res.status(400).json({ success: false, error: "Account holder name must be 3-120 letters, spaces or . ' & -" });
+    }
+    if (upi && !UPI_ID_PATTERN.test(upi)) {
+      return res.status(400).json({ success: false, error: 'Invalid UPI ID — expected format e.g. name@okhdfcbank' });
+    }
+
+    const { data: store, error: readError } = await selectStoreBillingRow(
+      storeId,
+      'name, bank_account_number, bank_ifsc_code, bank_branch_name, bank_passbook_storage_path'
+    );
+    if (readError) return sendError(res, where, 'Could not load the store', readError, undefined, { success: false });
+    if (!store) return res.status(404).json({ success: false, error: 'Store not found' });
+
+    const patch: Record<string, string | null> = {};
+    const changed: string[] = [];
+    const set = (column: string, value: string | undefined, clearable = false) => {
+      if (value === undefined) return;
+      if (!value && !clearable) return;
+      const next = value || null;
+      if (next !== (store[column] ?? null)) {
+        patch[column] = next;
+        changed.push(column);
+      }
+    };
+    set('bank_account_number', accountNumber);
+    set('bank_ifsc_code', ifsc);
+    set('bank_branch_name', branch);
+    set('bank_account_holder_name', holder);
+    set('payout_upi_id', upi, true);
+
+    if (file) {
+      const checked = checkUploadedDoc(file);
+      if ('error' in checked) return res.status(400).json({ success: false, error: checked.error });
+      // Timestamped, like the shopkeeper's upload: never overwrites the photo on file.
+      const storagePath = `${storeId}/passbook_cheque_${Date.now()}.${checked.ext}`;
+      const { error: uploadError } = await supabaseAdmin.storage
+        .from(VERIFICATION_DOCS_BUCKET)
+        .upload(storagePath, file.buffer, { contentType: file.mimetype, upsert: true });
+      if (uploadError) return sendError(res, where, 'Could not save the passbook photo', uploadError, undefined, { success: false });
+      patch.bank_passbook_storage_path = storagePath;
+      changed.push('bank_passbook_storage_path');
+    }
+
+    if (changed.length === 0) {
+      return res.status(400).json({ success: false, error: 'Nothing to change' });
+    }
+
+    const { error: updateError } = await supabaseAdmin
+      .from('stores')
+      .update({ ...patch, updated_at: new Date().toISOString() })
+      .eq('id', storeId);
+    if (updateError) {
+      return sendError(res, where, 'Could not save the payout details', updateError, undefined, { success: false });
+    }
+
+    // Field names only: account numbers stay out of the activity log.
+    await logAdminActivity(req, 'STORE_PAYOUT_DETAILS_SET', storeId, { store_name: store.name, fields: changed });
+
+    res.json({ success: true, changed });
+  } catch (error) {
+    return sendError(res, where, 'Could not save the payout details', error, undefined, { success: false });
   }
 }

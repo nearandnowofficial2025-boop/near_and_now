@@ -9,6 +9,7 @@ import { timingSafeEqual } from 'crypto';
 import { sendError, AppError } from '../utils/httpError.js';
 import * as loose from '../services/loosePrices.service.js';
 import { sweepStuckOrders } from './shopkeeper.controller.js';
+import * as contingency from '../services/contingency.service.js';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -213,6 +214,14 @@ export async function internalTick(req: Request, res: Response) {
   if (a.length !== b.length || !timingSafeEqual(a, b)) return res.status(401).json({ error: 'Unauthorized' });
 
   const out: Record<string, unknown> = {};
+  // First: an emergency shutdown whose countdown is over runs within a minute
+  // even if no admin is watching it (services/contingency.service.ts).
+  try {
+    out.contingency = await contingency.advance();
+  } catch (err) {
+    console.error('[internalTick] contingency.advance failed:', err);
+    out.contingency_error = true;
+  }
   try {
     out.orders = await sweepStuckOrders();
   } catch (err) {

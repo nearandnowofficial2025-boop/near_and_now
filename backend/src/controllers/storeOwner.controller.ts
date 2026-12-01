@@ -1,3 +1,4 @@
+import { isShutdownActive } from '../services/contingency.service.js';
 import { Request, Response, NextFunction } from 'express';
 import crypto from 'crypto';
 import { supabaseAdmin } from '../config/database.js';
@@ -186,6 +187,10 @@ export async function updateStoreStatus(req: Request, res: Response) {
 
     if (is_active === true && !owned.is_approved) {
       return res.status(403).json({ success: false, error: 'Store pending admin approval' });
+    }
+    // Emergency shutdown: stores stay offline until an admin presses Master Reset.
+    if (is_active === true && (await isShutdownActive())) {
+      return res.status(503).json({ success: false, error: 'Near & Now is temporarily closed, so stores cannot go online right now. Please try again later.', code: 'PLATFORM_SHUTDOWN' });
     }
 
     const { data, error } = await supabaseAdmin
@@ -1589,10 +1594,10 @@ export async function getStorePayoutHistory(req: Request, res: Response) {
   }
 }
 
-const IFSC_PATTERN = /^[A-Z]{4}0[A-Z0-9]{6}$/;
-const ACCOUNT_HOLDER_PATTERN = /^[A-Za-z][A-Za-z .'&-]{2,119}$/;
+export const IFSC_PATTERN = /^[A-Z]{4}0[A-Z0-9]{6}$/;
+export const ACCOUNT_HOLDER_PATTERN = /^[A-Za-z][A-Za-z .'&-]{2,119}$/;
 // name@handle, e.g. ramesh.das@okhdfcbank or 9876543210@ybl (stored lowercased).
-const UPI_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{1,255}@[a-z][a-z0-9.-]{1,63}$/;
+export const UPI_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{1,255}@[a-z][a-z0-9.-]{1,63}$/;
 
 /**
  * Submit a change to the store's bank/payout details for admin review — does

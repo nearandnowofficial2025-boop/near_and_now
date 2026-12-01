@@ -56,7 +56,8 @@ AS $$
       upper(regexp_replace(COALESCE(NULLIF(btrim(sj.j ->> 'gstin'), ''), docs.gst, ''), '\s', '', 'g')) AS gstin,
       regexp_replace(COALESCE(sj.j ->> 'bank_account_number', ''), '\s', '', 'g') AS account_number,
       upper(regexp_replace(COALESCE(sj.j ->> 'bank_ifsc_code', ''), '\s', '', 'g')) AS ifsc,
-      lower(regexp_replace(COALESCE(sj.j ->> 'upi_id', ''), '\s', '', 'g')) AS upi,
+      -- The column is payout_upi_id (migration 20261123000000); upi_id is read too in case it is ever renamed.
+      lower(regexp_replace(COALESCE(sj.j ->> 'payout_upi_id', sj.j ->> 'upi_id', ''), '\s', '', 'g')) AS upi,
       regexp_replace(COALESCE(sj.j ->> 'pincode', ''), '\s', '', 'g') AS pincode,
       (SELECT LEAST(count(*), 5)::int FROM public.store_images i WHERE i.store_id = s.id) AS photos
     FROM sj, docs

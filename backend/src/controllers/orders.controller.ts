@@ -1,3 +1,4 @@
+import { isShutdownActive, SHUTDOWN_CUSTOMER_MESSAGE } from '../services/contingency.service.js';
 import { Request, Response } from 'express';
 import { randomInt } from 'crypto';
 import {
@@ -54,6 +55,10 @@ export class OrdersController {
   /** Checkout flow from web app — uses service role on server (RLS-safe). */
   async placeCheckout(req: Request, res: Response) {
     try {
+      // Emergency shutdown (services/contingency.service.ts): no new orders until Master Reset.
+      if (await isShutdownActive()) {
+        return res.status(503).json({ error: SHUTDOWN_CUSTOMER_MESSAGE, code: 'PLATFORM_SHUTDOWN' });
+      }
       // Never trust the client-sent user_id — the order must belong to whoever
       // actually authenticated (requireCustomer), not whoever the body claims.
       const body = { ...req.body, user_id: req.customerId };
@@ -105,6 +110,9 @@ export class OrdersController {
 
   async createOrder(req: Request, res: Response) {
     try {
+      if (await isShutdownActive()) {
+        return res.status(503).json({ error: SHUTDOWN_CUSTOMER_MESSAGE, code: 'PLATFORM_SHUTDOWN' });
+      }
       const {
         delivery_address,
         delivery_latitude,
