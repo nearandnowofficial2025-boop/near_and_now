@@ -18,7 +18,10 @@ import {
   ACCOUNT_HOLDER_PATTERN,
   IFSC_PATTERN,
   UPI_ID_PATTERN,
+  MAX_STORE_IMAGES,
+  STORE_IMAGES_BUCKET,
   suspendStoreIfApprovedAndGetName,
+  syncStoreCoverImage,
 } from './storeOwner.controller.js';
 import { sendError } from '../utils/httpError.js';
 import { selectStoreBillingRow } from '../utils/storeBilling.js';
@@ -811,5 +814,89 @@ export async function adminSaveStoreBillingInfo(req: Request, res: Response) {
     res.json({ success: true, changed });
   } catch (error) {
     return sendError(res, where, 'Could not save the payout details', error, undefined, { success: false });
+  }
+}
+
+const STORE_PHOTO_MIME: Record<string, string> = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp' };
+
+/**
+ * An admin adds a storefront photo to a store's gallery (KeepCheck app:
+ * photos taken on a visit). Stored exactly like the shopkeeper's own photos:
+ * the public `store-images` bucket under the store's folder, one
+ * `store_images` row, at most MAX_STORE_IMAGES per store, cover re-synced.
+ * It is recorded as approved by this admin, since an admin took it; and
+ * unlike the shopkeeper's route it works before the store is approved, which
+ * is when onboarding photos are taken.
+ * Multipart: `file` (JPG, PNG or WebP).
+ */
+export async function adminAddStoreImage(req: Request, res: Response) {
+  const where = 'adminStores.adminAddStoreImage';
+  try {
+    const { id: storeId } = req.params;
+    const file = (req as Request & { file?: UploadedFile }).file;
+    if (!file) return res.status(400).json({ success: false, error: 'Attach a photo' });
+    const ext = STORE_PHOTO_MIME[file.mimetype];
+    if (!ext) return res.status(400).json({ success: false, error: 'Store photos must be JPG, PNG or WebP' });
+    if (!fileMatchesDeclaredExt(file.buffer, ext)) return res.status(400).json({ success: false, error: 'File content does not match its declared type' });
+
+    const { data: store } = await supabaseAdmin.from('stores').select('name').eq('id', storeId).is('deleted_at', null).maybeSingle();
+    if (!store) return res.status(404).json({ success: false, error: 'Store not found' });
+
+    const { count } = await supabaseAdmin.from('store_images').select('id', { count: 'exact', head: true }).eq('store_id', storeId);
+    if ((count ?? 0) >= MAX_STORE_IMAGES) {
+      return res.status(400).json({ success: false, error: `A store can have at most ${MAX_STORE_IMAGES} photos. Remove one before adding another.` });
+    }
+
+    const storagePath = `${storeId}/admin-${Date.now()}.${ext}`;
+    const { error: uploadError } = await supabaseAdmin.storage
+      .from(STORE_IMAGES_BUCKET)
+      .upload(storagePath, file.buffer, { contentType: file.mimetype, upsert: false });
+    if (uploadError) return sendError(res, where, 'Could not save the photo', uploadError, undefined, { success: false });
+    const url = supabaseAdmin.storage.from(STORE_IMAGES_BUCKET).getPublicUrl(storagePath).data.publicUrl;
+
+    const now = new Date().toISOString();
+    const { data: inserted, error: insertError } = await supabaseAdmin
+      .from('store_images')
+      .insert({ store_id: storeId, url, storage_path: storagePath, sort_order: count ?? 0, status: 'approved', reviewed_by: req.adminId, reviewed_at: now })
+      .select()
+      .single();
+    if (insertError) {
+      // Do not leave a file nobody points at.
+      await supabaseAdmin.storage.from(STORE_IMAGES_BUCKET).remove([storagePath]);
+      return sendError(res, where, 'Could not record the photo', insertError, undefined, { success: false });
+    }
+
+    await syncStoreCoverImage(storeId);
+    await logAdminActivity(req, 'STORE_PHOTO_ADDED', storeId, { store_name: store.name, image_id: inserted.id });
+    res.json({ success: true, image: inserted });
+  } catch (error) {
+    return sendError(res, where, 'Could not add the store photo', error, undefined, { success: false });
+  }
+}
+
+/** An admin removes a storefront photo: the row, then the file (best effort), then the cover is re-synced. */
+export async function adminDeleteStoreImage(req: Request, res: Response) {
+  const where = 'adminStores.adminDeleteStoreImage';
+  try {
+    const { id: storeId, imageId } = req.params;
+    const { data: image } = await supabaseAdmin
+      .from('store_images')
+      .select('id, storage_path')
+      .eq('id', imageId)
+      .eq('store_id', storeId)
+      .maybeSingle();
+    if (!image) return res.status(404).json({ success: false, error: 'Photo not found for this store' });
+
+    const { error: deleteError } = await supabaseAdmin.from('store_images').delete().eq('id', imageId);
+    if (deleteError) return sendError(res, where, 'Could not remove the photo', deleteError, undefined, { success: false });
+
+    const { error: storageError } = await supabaseAdmin.storage.from(STORE_IMAGES_BUCKET).remove([image.storage_path]);
+    if (storageError) console.error('adminDeleteStoreImage storage cleanup error:', storageError);
+
+    await syncStoreCoverImage(storeId);
+    await logAdminActivity(req, 'STORE_PHOTO_REMOVED', storeId, { image_id: imageId });
+    res.json({ success: true });
+  } catch (error) {
+    return sendError(res, where, 'Could not remove the store photo', error, undefined, { success: false });
   }
 }

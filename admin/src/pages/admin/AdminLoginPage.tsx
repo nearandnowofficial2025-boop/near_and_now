@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, type FormEvent } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { AlertCircle, Building2, Eye, EyeOff, Lock } from 'lucide-react';
-import { authenticateAdmin } from '../../services/adminAuthService';
+import { authenticateAdmin, TwoFactorRequiredError } from '../../services/adminAuthService';
 import { setAdminSession } from '../../services/adminSession';
 import { isAdminAuthenticated } from '../../services/secureAdminAuth';
 import { Alert, Badge, Button, Checkbox, FormField, IconButton, Input } from '../../components/ui';
@@ -48,6 +48,8 @@ const AdminLoginPage = () => {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
+  const [needsCode, setNeedsCode] = useState(false);
+  const [code, setCode] = useState('');
   const [rememberMe, setRememberMe] = useState(false);
   const [error, setError] = useState('');
   const [emailError, setEmailError] = useState('');
@@ -117,7 +119,7 @@ const AdminLoginPage = () => {
       // real message (including its rate-limit message) on any non-2xx
       // response, caught below; a `null` result here means an actual network
       // failure, not a login failure.
-      const result = await authenticateAdmin(email, password);
+      const result = await authenticateAdmin(email, password, needsCode ? code.trim() : undefined);
 
       if (!result) {
         setError('Could not reach the server. Please check your connection and try again.');
@@ -139,6 +141,13 @@ const AdminLoginPage = () => {
         console.error('Login error:', err);
       }
       const message = err instanceof Error ? err.message : '';
+      if (err instanceof TwoFactorRequiredError) {
+        // First ask is a prompt, not an error; a wrong code is shown as one.
+        if (needsCode) setError(message);
+        setNeedsCode(true);
+        setCode('');
+        return;
+      }
       setError(message || 'An error occurred. Please try again.');
     } finally {
       setLoading(false);
@@ -242,6 +251,24 @@ const AdminLoginPage = () => {
                     }
                   />
                 </FormField>
+
+                {/* Two-step sign-in: shown only after the server asks for it (password already correct). */}
+                {needsCode ? (
+                  <FormField label="6-digit code" htmlFor="totp" hint="From your authenticator app. A new code appears every 30 seconds.">
+                    <Input
+                      id="totp"
+                      name="totp"
+                      inputMode="numeric"
+                      autoComplete="one-time-code"
+                      value={code}
+                      onChange={(e) => setCode(e.target.value.replace(/[^0-9]/g, '').slice(0, 6))}
+                      autoFocus
+                      placeholder="000000"
+                      className="font-mono tracking-[0.4em]"
+                      leftIcon={<Lock aria-hidden="true" />}
+                    />
+                  </FormField>
+                ) : null}
 
                 <Checkbox
                   id="rememberMe"

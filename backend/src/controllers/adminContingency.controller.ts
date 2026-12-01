@@ -3,11 +3,20 @@ import { supabaseAdmin } from '../config/database.js';
 import { hasPermission } from '../utils/adminPermissions.js';
 import { sendError } from '../utils/httpError.js';
 import * as contingency from '../services/contingency.service.js';
+import { reportServerError, routeOf } from '../utils/monitoring.js';
 
 /**
  * Emergency shutdown endpoints for the admin panel and the KeepCheck app.
  * See services/contingency.service.ts and migration 20261201020000.
  */
+
+const NOTIFICATION_TITLE: Record<string, string> = {
+  CONTINGENCY_ARMED: 'Emergency shutdown armed',
+  CONTINGENCY_DISARMED: 'Emergency shutdown arming withdrawn',
+  CONTINGENCY_COUNTDOWN_STARTED: 'Emergency shutdown starts in 30 seconds',
+  CONTINGENCY_ABORTED: 'Emergency shutdown aborted',
+  CONTINGENCY_RESET: 'Emergency shutdown ended',
+};
 
 const NOT_INSTALLED_MESSAGE =
   'The emergency shutdown is not set up on this database yet. Apply migration 20261201020000_contingency_shutdown.sql.';
@@ -45,6 +54,15 @@ async function audit(req: Request, action: string, severity: 'high' | 'critical'
       description: `${who} ${description}`,
       user_agent: req.headers['user-agent'] ?? null,
     });
+    // Every admin's bell in the panel (AdminHeader polls admin_notifications).
+    await supabaseAdmin.from('admin_notifications').insert({
+      type: 'contingency',
+      title: NOTIFICATION_TITLE[action] ?? 'Emergency shutdown',
+      message: `${who} ${description}`,
+      data: { action, ...details },
+      actor_id: req.adminId,
+      actor_role: req.adminRole ?? null,
+    });
   } catch (err) {
     console.error('contingency audit write failed (non-blocking):', err);
   }
@@ -76,8 +94,19 @@ export async function getContingency(req: Request, res: Response) {
       state.status === 'executing' ||
       (state.status === 'countdown' && typeof state.executes_at === 'string' && Date.parse(state.executes_at) <= Date.now());
     if (due) {
-      await contingency.advance();
+      // A failure to run the shutdown must not take the status read down with
+      // it (2026-12-01: it did, so no admin could see the stuck countdown or
+      // abort it). The state is still returned, with the problem named.
+      let runError: string | null = null;
+      try {
+        await contingency.advance();
+      } catch (err) {
+        runError = err instanceof Error ? err.message : String((err as { message?: string })?.message ?? err);
+        console.error('[contingency] advance failed:', err);
+        void reportServerError(err, { where: 'adminContingency.advance', status: 500, requestId: req.requestId, method: req.method, route: routeOf(req) });
+      }
       state = await contingency.getState();
+      if (runError) state = { ...state, run_error: `The shutdown could not run: ${runError}` };
     }
     res.json(forAdmin(req, state));
   } catch (error) {

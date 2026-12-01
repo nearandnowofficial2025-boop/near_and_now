@@ -37,6 +37,8 @@ export const ROLE_PERMISSIONS: Record<AdminRole, string[]> = {
     'reviews.*',
     // Emergency shutdown: arm, abort, Master Reset (routes/adminContingency.routes.ts).
     'contingency.*',
+    // System diagnosis: read-only health checks (routes/adminDiagnostics.routes.ts).
+    'diagnostics.*',
   ],
   manager: [
     'products.view',

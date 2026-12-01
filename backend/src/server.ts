@@ -37,6 +37,7 @@ import adminSupportMessagesRoutes from './routes/adminSupportMessages.routes.js'
 import adminRiderPayoutsRoutes from './routes/adminRiderPayouts.routes.js';
 import adminCodCollectionsRoutes from './routes/adminCodCollections.routes.js';
 import adminContingencyRoutes from './routes/adminContingency.routes.js';
+import adminDiagnosticsRoutes from './routes/adminDiagnostics.routes.js';
 import adminStorePayoutsRoutes from './routes/adminStorePayouts.routes.js';
 import adminLoosePricesRoutes from './routes/adminLoosePrices.routes.js';
 import internalRoutes from './routes/internal.routes.js';
@@ -181,6 +182,7 @@ app.use('/api/admin', adminSupportMessagesRoutes);
 app.use('/api/admin', adminRiderPayoutsRoutes);
 app.use('/api/admin', adminCodCollectionsRoutes);
 app.use('/api/admin', adminContingencyRoutes);
+app.use('/api/admin', adminDiagnosticsRoutes);
 app.use('/api/admin', adminLoosePricesRoutes);
 app.use('/api/internal', internalRoutes);
 app.use('/api/admin', adminStorePayoutsRoutes);

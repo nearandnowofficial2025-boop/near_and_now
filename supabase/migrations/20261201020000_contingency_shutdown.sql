@@ -279,11 +279,23 @@ BEGIN
     RETURN NULL;
   END IF;
 
+  -- A countdown that nothing ran for 5 minutes is dropped, not run late. The
+  -- scheduler runs a due shutdown within a minute, so one this old was
+  -- blocked by an error; firing it whenever that clears, long after the three
+  -- admins armed it, is not what they asked for. They can arm again.
+  IF e.executes_at < NOW() - INTERVAL '5 minutes' THEN
+    UPDATE public.contingency_events
+    SET status = 'aborted', ended_at = NOW(),
+        stats = stats || jsonb_build_object('aborted_reason', 'not run within 5 minutes of the countdown ending')
+    WHERE id = e.id;
+    RETURN NULL;
+  END IF;
+
   INSERT INTO public.contingency_snapshot (event_id, kind, ref_id)
   SELECT e.id, 'store', s.id FROM public.stores s WHERE s.is_active IS TRUE
   ON CONFLICT DO NOTHING;
   INSERT INTO public.contingency_snapshot (event_id, kind, ref_id)
-  SELECT e.id, 'rider', d.id FROM public.delivery_partners d WHERE d.is_online IS TRUE
+  SELECT e.id, 'rider', d.user_id FROM public.delivery_partners d WHERE d.is_online IS TRUE
   ON CONFLICT DO NOTHING;
 
   UPDATE public.stores SET is_active = FALSE WHERE is_active IS TRUE;

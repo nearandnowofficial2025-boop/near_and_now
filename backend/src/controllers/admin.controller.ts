@@ -1,3 +1,4 @@
+import { checkTwoFactorAtLogin } from './adminTwoFactor.controller.js';
 import { Request, Response } from 'express';
 import crypto from 'crypto';
 import bcrypt from 'bcryptjs';
@@ -79,6 +80,19 @@ export class AdminController {
       if (!isValidPassword) {
         await this.recordFailedLogin(normalizedEmail, ipAddress, userAgent, `Admin login failed for ${normalizedEmail}`);
         return res.status(401).json({ error: 'Invalid email or password' });
+      }
+
+      // Two-step sign-in, for admins who turned it on (adminTwoFactor.controller.ts).
+      // Asked for only after the password is right, so it never reveals which
+      // emails have it on to someone guessing.
+      const { totp_code } = req.body as { totp_code?: unknown };
+      const twoFactor = await checkTwoFactorAtLogin((admin as any).id, totp_code);
+      if (twoFactor === 'required') {
+        return res.status(401).json({ error: 'Enter the 6-digit code from your authenticator app.', two_factor_required: true });
+      }
+      if (twoFactor === 'invalid') {
+        await this.recordFailedLogin(normalizedEmail, ipAddress, userAgent, `Admin login failed for ${normalizedEmail}: wrong two-step code`);
+        return res.status(401).json({ error: 'That code is not right, or it has already been used. Wait for the next code and try again.', two_factor_required: true });
       }
 
       const token = crypto.randomUUID();

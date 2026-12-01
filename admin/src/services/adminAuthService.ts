@@ -76,6 +76,7 @@ const ROLE_PERMISSIONS: Record<Admin['role'], string[]> = {
     'support_messages.*',
     'security_log.view',
     'contingency.*',
+    'diagnostics.*',
     'reviews.*'
   ],
   manager: [
@@ -120,7 +121,15 @@ const ROLE_PERMISSIONS: Record<Admin['role'], string[]> = {
 // Authenticate admin — verification + session issuance happen server-side
 // (POST /api/admin/login) so password_hash never reaches the browser and the
 // session token isn't self-issued client-side. See backend/src/controllers/admin.controller.ts.
-export async function authenticateAdmin(email: string, password: string): Promise<AuthenticatedAdmin | null> {
+/** Thrown by authenticateAdmin when the password is right and the account needs its two-step code (first ask, or a wrong code). */
+export class TwoFactorRequiredError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'TwoFactorRequiredError';
+  }
+}
+
+export async function authenticateAdmin(email: string, password: string, totpCode?: string): Promise<AuthenticatedAdmin | null> {
   const normalizedEmail = email.toLowerCase().trim();
 
   let response: Response;
@@ -128,7 +137,7 @@ export async function authenticateAdmin(email: string, password: string): Promis
     response = await fetch(apiUrl('/api/admin/login'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email: normalizedEmail, password }),
+      body: JSON.stringify({ email: normalizedEmail, password, ...(totpCode ? { totp_code: totpCode } : {}) }),
     });
   } catch (error) {
     // Network-level failure only (DNS/offline/etc) — a real HTTP response,
@@ -143,8 +152,12 @@ export async function authenticateAdmin(email: string, password: string): Promis
     // previously this was discarded and every failure showed a generic
     // "Invalid email or password", hiding a rate-limit block behind a
     // misleading message) instead of a one-size-fits-all fallback.
-    const json = await response.json().catch(() => null) as { error?: string } | null;
+    const json = await response.json().catch(() => null) as { error?: string; two_factor_required?: boolean } | null;
     if (import.meta.env.DEV) console.error('❌ Admin login failed:', response.status, json?.error);
+    // Two-step sign-in (backend adminTwoFactor.controller.ts): the password was right, the code is wanted.
+    if (json?.two_factor_required) {
+      throw new TwoFactorRequiredError(json.error || 'Enter the 6-digit code from your authenticator app.');
+    }
     // Failed-login/security-event recording now happens server-side inside
     // AdminController.login() (backend/src/controllers/admin.controller.ts),
     // using supabaseAdmin — the logFailedLogin()/logSecurityEvent() calls

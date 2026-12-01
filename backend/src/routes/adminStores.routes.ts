@@ -13,6 +13,8 @@ import {
   reviewProfileChangeRequest,
   adminSaveStoreVerificationDocument,
   adminSaveStoreBillingInfo,
+  adminAddStoreImage,
+  adminDeleteStoreImage,
 } from '../controllers/adminStores.controller.js';
 
 const router = Router();
@@ -26,6 +28,8 @@ router.patch('/stores/:id/verification-documents/:docType', requireAdmin, requir
 router.post('/stores/:id/verification-documents/:docType', requireAdmin, requirePermission('store_verification.edit'), docUpload.single('file'), adminSaveStoreVerificationDocument);
 router.post('/stores/:id/billing-info', requireAdmin, requirePermission('profile_change_requests.edit'), docUpload.single('file'), adminSaveStoreBillingInfo);
 router.get('/stores/:id/images', requireAdmin, requirePermission('store_verification.view'), getStoreImages);
+router.post('/stores/:id/images', requireAdmin, requirePermission('store_verification.edit'), docUpload.single('file'), adminAddStoreImage);
+router.delete('/stores/:id/images/:imageId', requireAdmin, requirePermission('store_verification.edit'), adminDeleteStoreImage);
 router.patch('/stores/:id/images/:imageId', requireAdmin, requirePermission('store_verification.edit'), reviewStoreImage);
 router.post('/stores/:id/notify-approved', requireAdmin, requirePermission('store_verification.edit'), notifyStoreApproved);
 router.get('/stores/profile-change-requests', requireAdmin, requirePermission('profile_change_requests.view'), listProfileChangeRequests);

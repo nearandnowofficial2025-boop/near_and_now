@@ -884,8 +884,8 @@ export async function requestProfileChange(req: Request, res: Response) {
   }
 }
 
-const STORE_IMAGES_BUCKET = 'store-images';
-const MAX_STORE_IMAGES = 5;
+export const STORE_IMAGES_BUCKET = 'store-images';
+export const MAX_STORE_IMAGES = 5;
 
 /** Recovers the Storage object path from a public URL for this bucket —
  * everything after `${STORE_IMAGES_BUCKET}/`, query string stripped. */
@@ -905,7 +905,7 @@ function storagePathFromUrl(url: string): string | null {
  * in sync anyway as a cheap single-field convenience for any future reader
  * that doesn't want to join store_images for a quick cover thumbnail.
  */
-async function syncStoreCoverImage(storeId: string) {
+export async function syncStoreCoverImage(storeId: string) {
   const { data: cover } = await supabaseAdmin
     .from('store_images')
     .select('url')

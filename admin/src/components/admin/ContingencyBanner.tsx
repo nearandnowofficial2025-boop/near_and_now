@@ -31,11 +31,12 @@ type State = {
   stats?: Stats;
   can_reset?: boolean;
   can_trigger?: boolean;
+  /** Set when the shutdown was due but could not run. */
+  run_error?: string;
 };
 
-/** Quiet polling while idle; fast while something is happening. */
-const IDLE_POLL_MS = 30_000;
-const LIVE_POLL_MS = 3_000;
+/** Read every 2 seconds, so an arming by another admin shows at once. Paused while the tab is hidden. */
+const POLL_MS = 2_000;
 
 async function call(path: string, method: 'GET' | 'POST', body?: unknown): Promise<State> {
   const res = await fetch(apiUrl(`/api/admin/contingency${path}`), {
@@ -68,16 +69,16 @@ const ContingencyBanner = () => {
   useEffect(() => {
     let stopped = false;
     const tick = async () => {
-      let live = false;
-      try {
-        const next = await call('', 'GET');
-        if (stopped) return;
-        apply(next);
-        live = next.status !== 'idle';
-      } catch {
-        live = true;
+      if (!document.hidden) {
+        try {
+          const next = await call('', 'GET');
+          if (stopped) return;
+          apply(next);
+        } catch {
+          // Keep what is on screen.
+        }
       }
-      if (!stopped) timer.current = window.setTimeout(tick, live ? LIVE_POLL_MS : IDLE_POLL_MS);
+      if (!stopped) timer.current = window.setTimeout(tick, POLL_MS);
     };
     void tick();
     return () => {
@@ -150,7 +151,7 @@ const ContingencyBanner = () => {
         </span>
         <p className="min-w-0 flex-1 text-sm">
           <span className="block text-base font-semibold">Emergency shutdown in {left} {left === 1 ? 'second' : 'seconds'}</span>
-          Every store and rider will go offline and every open order will be cancelled.
+          {state.run_error ?? 'Every store and rider will go offline and every open order will be cancelled.'}
         </p>
         {state.can_trigger ? (
           <Button variant="secondary" onClick={abort} loading={busy}>
