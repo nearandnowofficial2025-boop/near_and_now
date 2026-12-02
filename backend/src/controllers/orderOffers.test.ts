@@ -9,7 +9,7 @@
  *  - accept / decline on an offer id go to the database function with the
  *    caller's own stores, and its rule errors become the shop's words;
  *  - after a decision: write-offs, the customer told, dispatch or cancel;
- *  - the 5-minute window is checked cheaply before the database is asked;
+ *  - the answer window is checked cheaply before the database is asked;
  *  - the sweep leaves orders alone while shops are answering, decides the
  *    ones whose window is over and reveals paid orders' offers;
  *  - add-on items while shops are answering join the waiting lines;
@@ -206,7 +206,7 @@ describe('answering an offer', () => {
 });
 
 // ---------------------------------------------------------------------------
-describe('the 5-minute window', () => {
+describe('the answer window (2 minutes)', () => {
   const setup = (visible: Array<string | null>) => installFakeSupabase(supabaseAdmin, (c: Call) => {
     if (c.table === 'order_store_offers') return ok(visible.map((v) => ({ visible_at: v })));
     if (c.table === 'rpc:resolve_order_offers') return ok({ state: 'resolved', order_id: 'o1', assigned: [], unplaced_item_ids: [] });
@@ -214,13 +214,13 @@ describe('the 5-minute window', () => {
   });
 
   it('is checked from the offers before the database is asked to decide (no row lock while shops are answering)', async () => {
-    const fake = setup([ago(2), ago(1)]);
+    const fake = setup([ago(1.5), ago(1)]);
     expect(await resolveOrderOffersIfDue('o1')).toBe(false);
     expect(fake.on('rpc:resolve_order_offers')).toHaveLength(0);
   });
 
   it('once over (from when shops could first see the order), the order is decided', async () => {
-    const fake = setup([ago(6), ago(1)]);
+    const fake = setup([ago(2.5), ago(1)]);
     expect(await resolveOrderOffersIfDue('o1')).toBe(true);
     expect(fake.on('rpc:resolve_order_offers')[0].payload).toEqual({ p_order_id: 'o1', p_window_seconds: OFFER_WINDOW_SECONDS });
   });

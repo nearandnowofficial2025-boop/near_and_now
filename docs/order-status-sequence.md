@@ -29,6 +29,17 @@ The one sequence every app and the backend follow. Source of truth:
 - **Rider stages need a rider.** An order cannot be put into steps 4–6 by hand
   unless a rider is assigned to it.
 
+## How long each wait can last
+
+- **Stores answering (step 1).** Every nearby store is offered the order at
+  once. A store that accepts everything gets it immediately. If stores accept
+  only parts of it, the order waits until every store has answered or 2
+  minutes have passed (it was 5), then each item goes to the first store that
+  accepted it. A store that has not answered by then loses the order.
+- **Waiting for a rider (step 3).** Riders within 10 km of the store who are
+  online and have sent a location in the last 5 minutes are offered the
+  order, and it is offered again about once a minute until one accepts.
+
 ## Statuses that exist but are not part of the live flow
 
 - `preparing_order`: nothing sets it today. Stores have no "packed" button;

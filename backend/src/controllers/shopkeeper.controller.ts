@@ -1273,8 +1273,18 @@ async function settleOrderAfterReallocation(orderId: string) {
 
 // ── Offers: every nearby shop is asked at once (2026-11-17) ───────────────────
 
-/** How long shops have to answer an order, from when they could first see it. */
-export const OFFER_WINDOW_SECONDS = STALE_ALLOCATION_MS / 1000;
+/**
+ * How long shops have to answer an order, from when they could first see it.
+ *
+ * An order where one shop accepts everything is settled at once. Otherwise
+ * (a shop accepts only some items) it waits until every shop has answered or
+ * this window ends, so one shop sitting on its offer held the whole order for
+ * the full window. That was 5 minutes; with the sweep on top the customer saw
+ * 5 to 6 minutes of nothing. 2 minutes is still ample for a shop that has its
+ * phone ringing, and a shop that misses it simply loses that order.
+ */
+const OFFER_WINDOW_MS = 2 * 60 * 1000;
+export const OFFER_WINDOW_SECONDS = OFFER_WINDOW_MS / 1000;
 
 type OfferResolution = {
   state: 'waiting' | 'won' | 'resolved' | 'nothing' | 'inactive';
@@ -1374,7 +1384,7 @@ export async function resolveOrderOffersIfDue(orderId: string): Promise<boolean>
   const visible = ((open ?? []) as Array<{ visible_at: string | null }>)
     .map((o) => (o.visible_at ? Date.parse(o.visible_at) : NaN))
     .filter(Number.isFinite);
-  if (!visible.length || Date.now() - Math.min(...visible) < STALE_ALLOCATION_MS) return false;
+  if (!visible.length || Date.now() - Math.min(...visible) < OFFER_WINDOW_MS) return false;
   const { data, error: rpcErr } = await supabaseAdmin.rpc('resolve_order_offers', {
     p_order_id: orderId,
     p_window_seconds: OFFER_WINDOW_SECONDS,
@@ -1509,7 +1519,7 @@ export async function sweepStuckOrders(): Promise<{ abandonedOrders: number; exp
     }
   }
   for (const [orderId, t] of firstVisible) {
-    if (Date.now() - t < STALE_ALLOCATION_MS) continue;
+    if (Date.now() - t < OFFER_WINDOW_MS) continue;
     try {
       if (await resolveOrderOffersIfDue(orderId)) result.resolvedOfferOrders++;
     } catch (err) {
