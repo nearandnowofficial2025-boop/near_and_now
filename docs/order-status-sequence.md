@@ -20,8 +20,10 @@ The one sequence every app and the backend follow. Source of truth:
   (steps 1–3). After that only an admin can, from KeepCheck or the panel.
   Cancelling refunds whatever was paid.
 - **Handover at the shop.** Each store on an order has a 4-digit pickup code,
-  shown in the shopkeeper app. The rider must enter it; an order cannot be
-  marked picked up without the code for every store.
+  shown in the shopkeeper app, which the rider enters. The server refuses
+  "picked up" without every store's code only when the backend environment
+  variable `REQUIRE_PICKUP_CODE=true` is set. It is off by default because a
+  rider app build with no code screen would be unable to pick up at all.
 - **Handover to the customer.** The customer has a 4-digit delivery OTP. The
   order cannot be marked delivered until the rider enters it.
 - **Rider stages need a rider.** An order cannot be put into steps 4–6 by hand

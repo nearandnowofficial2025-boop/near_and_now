@@ -153,7 +153,23 @@ describe('pickup needs the shop\'s code', () => {
   const ctrl = new DeliveryPartnerController();
   const req = () => ({ params: { orderId: 'o1' }, riderId: 'r1', body: {} }) as unknown as Request;
 
+  afterEach(() => { delete process.env.REQUIRE_PICKUP_CODE; });
+
+  it('with the flag off (default), an old rider app can still pick up without the code', async () => {
+    const fake = installFakeSupabase(supabaseAdmin, (c) => {
+      if (c.table === 'delivery_partners') return ok({ is_approved: true, status: 'active', is_online: true });
+      if (c.table === 'order_store_allocations') return ok([{ id: 'a1', status: 'accepted' }]);
+      if (c.table === 'customer_orders' && c.op === 'update') return ok([{ id: 'o1' }]);
+      return ok(null);
+    });
+    const res = mockRes();
+    await ctrl.markPickedUp(req(), res as never);
+    expect(res.statusCode ?? 200).toBe(200);
+    expect(fake.on('customer_orders', 'update')).toHaveLength(1);
+  });
+
   it('refuses "picked up" while a store has not had its code entered, and changes nothing', async () => {
+    process.env.REQUIRE_PICKUP_CODE = 'true';
     const fake = installFakeSupabase(supabaseAdmin, (c) => {
       if (c.table === 'delivery_partners') return ok({ is_approved: true, status: 'active', is_online: true });
       if (c.table === 'order_store_allocations') return ok([{ id: 'a1', status: 'accepted' }]);

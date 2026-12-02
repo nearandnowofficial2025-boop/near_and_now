@@ -1220,7 +1220,13 @@ export class DeliveryPartnerController {
         .eq('order_id', orderId)
         .eq('status', 'accepted');
       if (stopsError) throw stopsError;
-      if (stops && stops.length > 0) {
+      // Enforced only when REQUIRE_PICKUP_CODE=true. A rider app build with no
+      // code-entry screen calls this endpoint as its only way to pick up; refusing
+      // it there would stop every delivery. Turn the flag on once the rider app
+      // in riders' hands has the code screen.
+      if (stops && stops.length > 0 && process.env.REQUIRE_PICKUP_CODE !== 'true') {
+        console.warn('[markPickedUp] picked up without the pickup code (REQUIRE_PICKUP_CODE is off):', { orderId, riderId, stores: stops.length });
+      } else if (stops && stops.length > 0) {
         return res.status(409).json({
           error: 'Ask the shopkeeper for the 4-digit pickup code and enter it for each store before marking the order picked up.',
           code: 'PICKUP_CODE_REQUIRED',
