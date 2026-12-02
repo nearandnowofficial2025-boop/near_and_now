@@ -20,7 +20,7 @@ function istParts(iso: string): { day: string; hour: number } {
 export async function getLiveMap(_req: Request, res: Response) {
   try {
     const [{ data: stores, error: storesError }, { data: riders }, { data: locations }] = await Promise.all([
-      supabaseAdmin.from('stores').select('id, name, latitude, longitude, is_active, is_approved').is('deleted_at', null).eq('is_approved', true).limit(2000),
+      supabaseAdmin.from('stores').select('id, name, phone, latitude, longitude, is_active, is_approved').is('deleted_at', null).eq('is_approved', true).limit(2000),
       supabaseAdmin.from('delivery_partners').select('user_id, name, phone, is_online, status, last_seen').eq('status', 'active').limit(2000),
       supabaseAdmin.from('driver_locations').select('delivery_partner_id, latitude, longitude, updated_at').limit(2000),
     ]);
@@ -32,7 +32,7 @@ export async function getLiveMap(_req: Request, res: Response) {
       as_of: new Date().toISOString(),
       stores: (stores ?? [])
         .filter((s: any) => s.latitude != null && s.longitude != null)
-        .map((s: any) => ({ id: s.id, name: s.name, lat: Number(s.latitude), lng: Number(s.longitude), online: s.is_active === true })),
+        .map((s: any) => ({ id: s.id, name: s.name, phone: s.phone ?? null, lat: Number(s.latitude), lng: Number(s.longitude), online: s.is_active === true })),
       riders: (riders ?? [])
         .map((r: any) => ({ r, at: where.get(r.user_id) as any }))
         .filter(({ at }) => at && at.latitude != null && at.longitude != null)
