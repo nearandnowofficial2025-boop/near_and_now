@@ -961,6 +961,8 @@ export class DatabaseService {
      * an older app (or the website), which only knows the catalogue price.
      */
     appBuild?: number | null;
+    /** An order another attempt at this same checkout already placed (utils/orderPlacementGuard.ts). */
+    knownDuplicateOrderId?: string | null;
   } = {}) {
     if (!isSupabaseServiceRoleConfigured) {
       throw new Error(
@@ -1192,17 +1194,27 @@ export class DatabaseService {
     // immediately re-orders the same cart would otherwise get the dead
     // order's id back and nothing new would be placed. (2026-10-04 audit)
     const recentDuplicateP = settled(
-      supabaseAdmin
-        .from('customer_orders')
-        .select('*')
-        .eq('customer_id', orderData.user_id)
-        .eq('total_amount', orderData.order_total)
-        .eq('subtotal_amount', trustedSubtotal)
-        .neq('status', 'order_cancelled')
-        .gte('created_at', dedupeWindowStart)
-        .order('created_at', { ascending: false })
-        .limit(1)
-        .maybeSingle()
+      client.knownDuplicateOrderId
+        ? // The placement guard already knows which order this checkout produced: answer with that one,
+          // however long ago it was placed. A cancelled one does not count, as below.
+          supabaseAdmin
+            .from('customer_orders')
+            .select('*')
+            .eq('id', client.knownDuplicateOrderId)
+            .eq('customer_id', orderData.user_id)
+            .neq('status', 'order_cancelled')
+            .maybeSingle()
+        : supabaseAdmin
+            .from('customer_orders')
+            .select('*')
+            .eq('customer_id', orderData.user_id)
+            .eq('total_amount', orderData.order_total)
+            .eq('subtotal_amount', trustedSubtotal)
+            .neq('status', 'order_cancelled')
+            .gte('created_at', dedupeWindowStart)
+            .order('created_at', { ascending: false })
+            .limit(1)
+            .maybeSingle()
     );
 
     let trustedDiscountAmount = 0;

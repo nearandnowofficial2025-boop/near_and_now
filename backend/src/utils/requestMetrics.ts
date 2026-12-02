@@ -32,7 +32,22 @@ export function outsideRequest<T>(fn: () => T): T {
   return requestDbStats.exit(fn);
 }
 
+/**
+ * Every call to Supabase gets a deadline. Without one, a connection that
+ * stalls (a resumed instance holding a dead socket) hangs the request until
+ * the app gives up 30 seconds later; with one, the call fails fast and the
+ * caller's own error handling answers the app.
+ */
+export const DB_CALL_TIMEOUT_MS = 20_000;
+
+function withDeadline(init: RequestInit | undefined): RequestInit {
+  const deadline = AbortSignal.timeout(DB_CALL_TIMEOUT_MS);
+  const signal = init?.signal ? AbortSignal.any([init.signal, deadline]) : deadline;
+  return { ...init, signal };
+}
+
 export const instrumentedFetch: typeof fetch = async (input, init) => {
+  init = withDeadline(init);
   const stats = requestDbStats.getStore();
   if (!stats) return fetch(input, init);
   const started = performance.now();

@@ -122,15 +122,18 @@ describe('legacy markPickedUp', () => {
 
 describe('dispatchReadyOrdersToDriver re-opens expired offers', () => {
   it('re-offers an order whose earlier offer expired, inserts new ones, and respects a rejection', async () => {
-    const near = (id: string) => ({ id, delivery_latitude: KOLKATA.lat + 0.01, delivery_longitude: KOLKATA.lng });
+    const ids = ['fresh', 'expired-before', 'declined'];
     const fake = installFakeSupabase(supabaseAdmin, (c) => {
       if (c.table === 'driver_locations') return ok({ latitude: KOLKATA.lat, longitude: KOLKATA.lng });
-      if (c.table === 'customer_orders') return ok([near('fresh'), near('expired-before'), near('declined')]);
+      if (c.table === 'delivery_partners') return ok({ is_online: true, status: 'active' });
+      if (c.table === 'customer_orders') return ok(ids.map((id) => ({ id })));
+      if (c.table === 'order_store_allocations') return ok(ids.map((id) => ({ order_id: id, store_id: 's1', sequence_number: 1 })));
+      if (c.table === 'stores') return ok([{ id: 's1', latitude: KOLKATA.lat + 0.01, longitude: KOLKATA.lng }]);
       if (c.table === 'driver_order_offers' && c.op === 'select') return ok([{ order_id: 'expired-before', status: 'expired' }, { order_id: 'declined', status: 'rejected' }]);
       return undefined;
     });
     await dispatchReadyOrdersToDriver('d1');
-    expect(fake.on('driver_order_offers', 'insert')[0].payload).toEqual([{ order_id: 'fresh', driver_id: 'd1', status: 'pending' }]);
+    expect(fake.on('driver_order_offers', 'upsert')[0].payload).toEqual([{ order_id: 'fresh', driver_id: 'd1', status: 'pending' }]);
     const reopen = fake.on('driver_order_offers', 'update')[0];
     expect(reopen.payload).toEqual({ status: 'pending', responded_at: null });
     expect(hasFilter(reopen, 'in', 'order_id', ['expired-before'])).toBe(true);

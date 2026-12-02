@@ -142,8 +142,10 @@ app.use(requestContext);
 // warm instance, kept alive past the response with waitUntil. The apps poll
 // constantly while orders are in flight, so this tracks real activity.
 if (process.env.VERCEL) {
-  app.use((_req: Request, _res: Response, next: NextFunction) => {
-    triggerOrderSweep();
+  // Not on the requests that place or pay for an order: they must not compete with a sweep.
+  const NO_SWEEP = /^\/api\/(orders\/place|orders\/create|payment\/|wallet\/pay-order)/;
+  app.use((req: Request, _res: Response, next: NextFunction) => {
+    if (!(req.method === 'POST' && NO_SWEEP.test(req.path))) triggerOrderSweep();
     next();
   });
 }

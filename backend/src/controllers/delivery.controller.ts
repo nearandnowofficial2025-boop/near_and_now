@@ -291,9 +291,11 @@ export class DeliveryController {
       const result = await databaseService.assignDeliveryAgent(orderId, agentId, partnerId);
       res.json(result);
 
-      // Push notification to the rider (best-effort, after response)
-      setImmediate(async () => {
-        try {
+      // Push notification to the rider, after the response. Kept alive with
+      // runInBackground: a bare setImmediate is frozen on Vercel once the
+      // response is sent, so the rider was often never told.
+      runInBackground('assignDeliveryAgent: notify rider', async () => {
+        {
           const { supabaseAdmin } = await import('../config/database.js');
           const { data: order } = await supabaseAdmin
             .from('customer_orders')
@@ -307,7 +309,7 @@ export class DeliveryController {
             .maybeSingle();
           const storeName = (storeOrder as any)?.stores?.name || 'a store';
           await notificationService.notifyRiderNewOrder(agentId, orderId, order?.order_code || orderId, storeName);
-        } catch { /* non-critical */ }
+        }
       });
     } catch (error) {
       return sendError(res, 'DeliveryController.assignDeliveryAgent', 'Could not assign delivery agent', error);

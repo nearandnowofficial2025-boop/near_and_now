@@ -20,8 +20,10 @@ const flush = async () => {
 
 describe('triggerOrderSweep', () => {
   it('runs once for a burst of requests, and again only after the 55 s throttle', async () => {
+    // A fresh instance waits 20 s before its first sweep (it exists to answer a request), so start a minute in.
+    const t0 = Date.now() + 60_000;
     vi.useFakeTimers({ toFake: ['Date'] });
-    vi.setSystemTime(new Date('2026-10-04T10:00:00Z'));
+    vi.setSystemTime(new Date(t0));
     const fake = installFakeSupabase(supabaseAdmin, (c) => (c.table === 'customer_orders' ? { data: [], error: null } : undefined));
     // Each sweep starts with one read: the abandoned-payment query (columns 'id').
     const sweeps = () => fake.on('customer_orders', 'select').filter((c) => c.columns === 'id').length;
@@ -30,14 +32,24 @@ describe('triggerOrderSweep', () => {
     await flush();
     expect(sweeps()).toBe(1);
 
-    vi.setSystemTime(new Date('2026-10-04T10:00:54Z'));
+    vi.setSystemTime(new Date(t0 + 54_000));
     triggerOrderSweep();
     await flush();
     expect(sweeps()).toBe(1);
 
-    vi.setSystemTime(new Date('2026-10-04T10:00:56Z'));
+    vi.setSystemTime(new Date(t0 + 56_000));
     triggerOrderSweep();
     await flush();
     expect(sweeps()).toBe(2);
+  });
+
+  it('does not sweep on the first request of a fresh instance', async () => {
+    vi.resetModules();
+    const fresh = await import('./shopkeeper.controller.js');
+    const { supabaseAdmin: db } = await import('../config/database.js');
+    const fake = installFakeSupabase(db, (c) => (c.table === 'customer_orders' ? { data: [], error: null } : undefined));
+    fresh.triggerOrderSweep();
+    await flush();
+    expect(fake.on('customer_orders', 'select')).toHaveLength(0);
   });
 });

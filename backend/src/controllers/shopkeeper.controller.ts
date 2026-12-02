@@ -1413,6 +1413,8 @@ const SWEEP_LOOKBACK_MS = 7 * 24 * 60 * 60 * 1000;
 
 export async function sweepStuckOrders(): Promise<{ abandonedOrders: number; expiredOrders: number; rehomedOrders: number; settledOrders: number; resolvedOfferOrders: number }> {
   const result = { abandonedOrders: 0, expiredOrders: 0, rehomedOrders: 0, settledOrders: 0, resolvedOfferOrders: 0 };
+  // Orders ready and waiting for a rider: offer them again to whoever is near now.
+  await redispatchWaitingOrders().catch((err) => console.error('[sweepStuckOrders] re-dispatch failed:', err));
   const lookback = new Date(Date.now() - SWEEP_LOOKBACK_MS).toISOString();
   const liveStatuses = [...REALLOCATABLE_ORDER_STATUSES];
 
@@ -1560,7 +1562,9 @@ export async function sweepStuckOrders(): Promise<{ abandonedOrders: number; exp
 // A little under the 60 s server interval, so a timer firing a few ms early
 // never makes the interval skip every other run.
 const ORDER_SWEEP_MIN_INTERVAL_MS = 55_000;
-let lastOrderSweepAt = 0;
+// Starts as "just ran": a fresh instance exists because a request needs answering, and that
+// request should not share its first seconds with a sweep. The sweep starts 20 s later.
+let lastOrderSweepAt = Date.now() - (ORDER_SWEEP_MIN_INTERVAL_MS - 20_000);
 let orderSweepInFlight = false;
 
 /**
@@ -1606,54 +1610,79 @@ const DRIVER_OFFER_RADIUS_KM = 10;
 // notification burst and offer-row count in areas with a lot of online drivers.
 const MAX_DRIVERS_PER_BROADCAST = 20;
 
-export async function dispatchReadyOrdersToDriver(driverId: string) {
+export async function dispatchReadyOrdersToDriver(driverId: string): Promise<boolean> {
   try {
-    const { data: locRow } = await supabaseAdmin
-      .from('driver_locations')
-      .select('latitude, longitude')
-      .eq('delivery_partner_id', driverId)
-      .gte('updated_at', new Date(Date.now() - DRIVER_LOCATION_STALE_MS).toISOString())
-      .maybeSingle();
+    const [{ data: locRow }, { data: rider }] = await Promise.all([
+      supabaseAdmin
+        .from('driver_locations')
+        .select('latitude, longitude')
+        .eq('delivery_partner_id', driverId)
+        .gte('updated_at', new Date(Date.now() - DRIVER_LOCATION_STALE_MS).toISOString())
+        .maybeSingle(),
+      supabaseAdmin.from('delivery_partners').select('is_online, status').eq('user_id', driverId).maybeSingle(),
+    ]);
 
-    if (!locRow) return; // No location on record (or it's stale), can't determine distance
+    // No location on record (or it's stale): can't tell how far they are. The
+    // caller must not count this as a check, so the next location post tries again.
+    if (!locRow) return false;
+    // Same rule as the broadcast: only a rider who is online and active is offered orders.
+    if (!rider || rider.is_online !== true || rider.status !== 'active') return true;
 
-    // Bounding-box pre-filter (backlog item 17) — previously every
-    // ready_for_pickup order platform-wide; the exact 10 km check below decides.
-    const box = boundingBox(locRow.latitude, locRow.longitude, DRIVER_OFFER_RADIUS_KM);
-    const { data: readyOrders } = await supabaseAdmin
+    // Orders waiting for a rider. Distance is measured from the store the rider
+    // must go to first, as the broadcast does. It used to be measured from the
+    // customer's door, so a rider beside the store but over 10 km from the
+    // customer was never offered the order when they came online.
+    const { data: readyOrders, error: readyErr } = await supabaseAdmin
       .from('customer_orders')
-      .select('id, delivery_latitude, delivery_longitude')
+      .select('id, status')
       .eq('status', 'ready_for_pickup')
-      .gte('delivery_latitude', box.minLat).lte('delivery_latitude', box.maxLat)
-      .gte('delivery_longitude', box.minLng).lte('delivery_longitude', box.maxLng);
+      .is('assigned_driver_id', null)
+      .gte('created_at', new Date(Date.now() - REDISPATCH_LOOKBACK_MS).toISOString())
+      .order('created_at', { ascending: true })
+      .limit(REDISPATCH_BATCH);
+    if (readyErr) throw readyErr;
+    if (!readyOrders?.length) return true;
 
-    if (!readyOrders?.length) return;
+    const readyIds = readyOrders.map((o: any) => o.id as string);
+    const { data: allocs, error: allocErr } = await supabaseAdmin
+      .from('order_store_allocations')
+      .select('order_id, store_id, sequence_number')
+      .in('order_id', readyIds)
+      .eq('status', 'accepted')
+      .order('sequence_number', { ascending: true });
+    if (allocErr) throw allocErr;
+    const firstStoreOf = new Map<string, string>();
+    for (const a of (allocs || []) as any[]) if (!firstStoreOf.has(a.order_id)) firstStoreOf.set(a.order_id, a.store_id);
+    const storeIds = [...new Set(firstStoreOf.values())];
+    if (!storeIds.length) return true;
+    const { data: stores } = await supabaseAdmin.from('stores').select('id, latitude, longitude').in('id', storeIds);
+    const storeAt = new Map(((stores || []) as any[]).map((st) => [st.id as string, st]));
 
-    const nearby = readyOrders.filter(
-      (o: any) => o.delivery_latitude &&
-        haversineKm(locRow.latitude, locRow.longitude, o.delivery_latitude, o.delivery_longitude) <= DRIVER_OFFER_RADIUS_KM
-    );
-    if (!nearby.length) return;
+    const nearby = readyIds.filter((id) => {
+      const st = storeAt.get(firstStoreOf.get(id) ?? '');
+      return st?.latitude != null && haversineKm(locRow.latitude, locRow.longitude, st.latitude, st.longitude) <= DRIVER_OFFER_RADIUS_KM;
+    });
+    if (!nearby.length) return true;
 
-    const orderIds = nearby.map((o: any) => o.id);
     const { data: existing } = await supabaseAdmin
       .from('driver_order_offers')
       .select('order_id, status')
       .eq('driver_id', driverId)
-      .in('order_id', orderIds);
+      .in('order_id', nearby);
 
     // An 'expired' row means another rider won this order earlier; if the
     // order is ready_for_pickup again (that rider released it), this driver
     // may be offered it once more. 'rejected' = this driver declined it.
     const existingByOrder = new Map((existing || []).map((e: any) => [e.order_id as string, e.status as string]));
-    const newOrderIds = nearby.filter((o: any) => !existingByOrder.has(o.id));
-    const reopenOrderIds = nearby.filter((o: any) => existingByOrder.get(o.id) === 'expired').map((o: any) => o.id);
-    if (!newOrderIds.length && !reopenOrderIds.length) return;
+    const newOrderIds = nearby.filter((id) => !existingByOrder.has(id));
+    const reopenOrderIds = nearby.filter((id) => existingByOrder.get(id) === 'expired');
+    if (!newOrderIds.length && !reopenOrderIds.length) return true;
 
     if (newOrderIds.length) {
-      await supabaseAdmin.from('driver_order_offers').insert(
-        newOrderIds.map((o: any) => ({ order_id: o.id, driver_id: driverId, status: 'pending' }))
-      );
+      const { error: insertErr } = await supabaseAdmin
+        .from('driver_order_offers')
+        .upsert(newOrderIds.map((id) => ({ order_id: id, driver_id: driverId, status: 'pending' })), { onConflict: 'order_id,driver_id', ignoreDuplicates: true });
+      if (insertErr) throw insertErr;
     }
     if (reopenOrderIds.length) {
       await supabaseAdmin
@@ -1665,11 +1694,48 @@ export async function dispatchReadyOrdersToDriver(driverId: string) {
     }
 
     runInBackground('notifyRiderOrderOffer', () =>
-      notificationService.notifyRiderOrderOffer(driverId, [...newOrderIds.map((o: any) => o.id), ...reopenOrderIds])
+      notificationService.notifyRiderOrderOffer(driverId, [...newOrderIds, ...reopenOrderIds])
     );
+    return true;
   } catch (err) {
     console.error('dispatchReadyOrdersToDriver error:', err);
+    return true;
   }
+}
+
+// Orders waiting for a rider are looked at again for this long, this many at a time.
+const REDISPATCH_LOOKBACK_MS = 6 * 60 * 60 * 1000;
+const REDISPATCH_BATCH = 40;
+
+/**
+ * Offers every order still waiting for a rider to the riders who are near its
+ * store now. The broadcast used to happen once, at the moment the order became
+ * ready: if no rider was online and in range in that instant, nothing ever
+ * offered it again unless the customer happened to keep the tracking screen
+ * open. This runs with every sweep (about once a minute).
+ */
+export async function redispatchWaitingOrders(): Promise<number> {
+  const { data: waiting, error } = await supabaseAdmin
+    .from('customer_orders')
+    .select('id, status')
+    .eq('status', 'ready_for_pickup')
+    .is('assigned_driver_id', null)
+    .gte('created_at', new Date(Date.now() - REDISPATCH_LOOKBACK_MS).toISOString())
+    .order('created_at', { ascending: true })
+    .limit(REDISPATCH_BATCH);
+  if (error) {
+    console.error('[redispatchWaitingOrders] could not read waiting orders:', error);
+    return 0;
+  }
+  let offered = 0;
+  for (const o of (waiting || []) as any[]) {
+    try {
+      if ((await broadcastToNearbyDrivers(o.id, { onlyNotifyNew: true })) > 0) offered++;
+    } catch (err) {
+      console.error('[redispatchWaitingOrders] broadcast failed:', err, { orderId: o.id });
+    }
+  }
+  return offered;
 }
 
 const UNPAID_ORDER_TTL_MS = 15 * 60 * 1000; // 15 minutes
@@ -1774,7 +1840,13 @@ export async function reBroadcastIfStuck(orderId: string, customerId: string) {
   await broadcastToNearbyDrivers(orderId);
 }
 
-export async function broadcastToNearbyDrivers(orderId: string) {
+/**
+ * `onlyNotifyNew` is for the once-a-minute re-dispatch: riders who already have
+ * this order on their offers list are not pinged again every minute; only a
+ * rider who is newly in range (or whose expired offer is re-opened) is.
+ * Returns how many riders now hold a pending offer from this call.
+ */
+export async function broadcastToNearbyDrivers(orderId: string, opts: { onlyNotifyNew?: boolean } = {}): Promise<number> {
   // Search center should be where the driver actually needs to go first — the
   // pickup store, not the customer's drop-off — otherwise a driver right next
   // to the store but far from the eventual delivery address never gets offered
@@ -1791,7 +1863,7 @@ export async function broadcastToNearbyDrivers(orderId: string) {
     .limit(1)
     .maybeSingle();
 
-  if (!firstAlloc?.store_id) return;
+  if (!firstAlloc?.store_id) return 0;
 
   const { data: store } = await supabaseAdmin
     .from('stores')
@@ -1799,7 +1871,7 @@ export async function broadcastToNearbyDrivers(orderId: string) {
     .eq('id', firstAlloc.store_id)
     .maybeSingle();
 
-  if (!store?.latitude) return;
+  if (!store?.latitude) return 0;
 
   // Bounding-box pre-filter (backlog item 17) — previously every fresh driver
   // location platform-wide; the exact 10 km check below decides.
@@ -1817,7 +1889,7 @@ export async function broadcastToNearbyDrivers(orderId: string) {
     if (dist <= DRIVER_OFFER_RADIUS_KM) distanceByDriverId.set(l.delivery_partner_id, dist);
   }
 
-  if (!distanceByDriverId.size) return;
+  if (!distanceByDriverId.size) return 0;
 
   const { data: rawPartners } = await supabaseAdmin
     .from('delivery_partners')
@@ -1826,7 +1898,7 @@ export async function broadcastToNearbyDrivers(orderId: string) {
     .eq('is_online', true)
     .eq('status', 'active');
 
-  if (!rawPartners?.length) return;
+  if (!rawPartners?.length) return 0;
 
   // Cap the broadcast to the nearest MAX_DRIVERS_PER_BROADCAST drivers instead of
   // pinging every online driver in the radius — bounds the push-notification burst
@@ -1835,10 +1907,21 @@ export async function broadcastToNearbyDrivers(orderId: string) {
     .sort((a, b) => (distanceByDriverId.get(a.user_id) ?? Infinity) - (distanceByDriverId.get(b.user_id) ?? Infinity))
     .slice(0, MAX_DRIVERS_PER_BROADCAST);
 
-  await supabaseAdmin.from('driver_order_offers').upsert(
+  // What each of these riders already has for this order, so we know who is being offered it for the first time.
+  const { data: existingOffers } = await supabaseAdmin
+    .from('driver_order_offers')
+    .select('driver_id, status')
+    .eq('order_id', orderId)
+    .in('driver_id', partners.map((p) => p.user_id));
+  const offerStatus = new Map(((existingOffers || []) as any[]).map((o) => [o.driver_id as string, o.status as string]));
+  const freshlyOffered = partners.filter((p) => !offerStatus.has(p.user_id) || offerStatus.get(p.user_id) === 'expired');
+
+  const { error: offerErr } = await supabaseAdmin.from('driver_order_offers').upsert(
     partners.map((p) => ({ order_id: orderId, driver_id: p.user_id, status: 'pending' })),
     { onConflict: 'order_id,driver_id', ignoreDuplicates: true }
   );
+  // A failed write here means no rider sees the order: say so loudly instead of carrying on as if offered.
+  if (offerErr) throw new Error(`could not write rider offers for order ${orderId}: ${offerErr.message}`);
   // ignoreDuplicates leaves rows that 'expired' when another rider won
   // untouched. If that rider has since released the order (rejectOrder puts
   // it back to ready_for_pickup), nobody from the original broadcast could
@@ -1851,7 +1934,7 @@ export async function broadcastToNearbyDrivers(orderId: string) {
     .in('driver_id', partners.map((p) => p.user_id))
     .eq('status', 'expired');
 
-  const partnersWithTokens = partners.filter((p) => p.expo_push_token);
+  const partnersWithTokens = (opts.onlyNotifyNew ? freshlyOffered : partners).filter((p) => p.expo_push_token);
   if (partnersWithTokens.length) {
     runInBackground('sendExpoPushBatchToDrivers', () =>
       notificationService.sendExpoPushBatchToDrivers(
@@ -1862,4 +1945,5 @@ export async function broadcastToNearbyDrivers(orderId: string) {
       )
     );
   }
+  return partners.filter((p) => offerStatus.get(p.user_id) !== 'rejected').length;
 }

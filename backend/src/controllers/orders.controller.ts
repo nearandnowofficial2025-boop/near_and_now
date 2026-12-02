@@ -1,3 +1,4 @@
+import { claimKeyFor, claimOrderPlacement, claimedOrderId, completeOrderPlacement, releaseOrderPlacement } from '../utils/orderPlacementGuard.js';
 import { isShutdownActive, SHUTDOWN_CUSTOMER_MESSAGE } from '../services/contingency.service.js';
 import { Request, Response } from 'express';
 import { randomInt } from 'crypto';
@@ -51,6 +52,10 @@ function mapOrderStatusToNotificationType(status: string): string | null {
   }
 }
 
+// A second attempt at a checkout waits this long for the first to finish: 20 x 600 ms.
+const HELD_CLAIM_POLLS = 20;
+const HELD_CLAIM_POLL_MS = 600;
+
 export class OrdersController {
   /** Checkout flow from web app — uses service role on server (RLS-safe). */
   async placeCheckout(req: Request, res: Response) {
@@ -80,9 +85,39 @@ export class OrdersController {
       // Customer app builds from 2026-11-17 on send their build number; the
       // checkout uses it to tell an outdated app to update (loose area prices).
       const appBuild = Number(req.headers?.['x-app-build']);
-      const order = await databaseService.placeCheckoutOrder(body, {
-        appBuild: Number.isInteger(appBuild) && appBuild > 0 ? appBuild : null,
-      });
+      const client = { appBuild: Number.isInteger(appBuild) && appBuild > 0 ? appBuild : null };
+
+      // One checkout, one order: a second attempt at the same cart while the
+      // first is still running waits for it and gets the first one's order.
+      const customerId = req.customerId as string;
+      const claimKey = claimKeyFor(body, req.headers?.['idempotency-key']);
+      const claim = await claimOrderPlacement(customerId, claimKey);
+      if (claim.state === 'held') {
+        let orderId = claim.orderId;
+        for (let i = 0; !orderId && i < HELD_CLAIM_POLLS; i++) {
+          await new Promise((resolve) => setTimeout(resolve, HELD_CLAIM_POLL_MS));
+          orderId = await claimedOrderId(customerId, claimKey);
+        }
+        if (!orderId) {
+          return res.status(409).json({
+            error: 'Your order is already being placed. Check My Orders in a moment before trying again.',
+            code: 'ORDER_IN_PROGRESS',
+          });
+        }
+        const order = await databaseService.placeCheckoutOrder(body, { ...client, knownDuplicateOrderId: orderId });
+        // That order had been cancelled, so this placed a new one: the claim now stands for it.
+        if (order.id !== orderId) await completeOrderPlacement(customerId, claimKey, order.id);
+        return res.status(201).json(order);
+      }
+
+      let order;
+      try {
+        order = await databaseService.placeCheckoutOrder(body, client);
+      } catch (placeError) {
+        if (claim.state === 'claimed') await releaseOrderPlacement(customerId, claimKey);
+        throw placeError;
+      }
+      if (claim.state === 'claimed') await completeOrderPlacement(customerId, claimKey, order.id);
       res.status(201).json(order);
     } catch (error: unknown) {
       console.error('Error placing checkout order:', error);
@@ -417,12 +452,22 @@ export class OrdersController {
 
       const { data: existing, error: fetchErr } = await supabaseAdmin
         .from('customer_orders')
-        .select('id, status')
+        .select('id, status, assigned_driver_id')
         .eq('id', orderId)
         .maybeSingle();
 
       if (fetchErr || !existing) {
         return res.status(404).json({ error: 'Order not found' });
+      }
+
+      // A status that says a rider has the order, on an order no rider has,
+      // leaves it stuck: nobody is offered it and no rider's app shows it.
+      const NEEDS_RIDER = ['delivery_partner_assigned', 'picking_up', 'order_picked_up', 'in_transit'];
+      if (NEEDS_RIDER.includes(status) && !(existing as any).assigned_driver_id) {
+        return res.status(409).json({
+          error: 'No rider has this order yet. Assign a rider first (Assign a rider), or set it to "ready for pickup" to offer it to nearby riders.',
+          code: 'NO_RIDER_ASSIGNED',
+        });
       }
 
       // Terminal states can't be moved out of once reached — otherwise an admin
@@ -535,6 +580,16 @@ export class OrdersController {
       }
       if (existing.customer_id !== req.customerId) {
         return res.status(403).json({ error: 'Not authorized to cancel this order' });
+      }
+      // The rule: a customer can cancel until a rider is assigned. The database
+      // function checks the store rows for a rider; an order can also carry its
+      // rider only on the order row, or already be on its way, so check those too.
+      const RIDER_STAGES = ['delivery_partner_assigned', 'picking_up', 'order_picked_up', 'in_transit'];
+      if ((existing as any).assigned_driver_id || RIDER_STAGES.includes((existing as any).status)) {
+        return res.status(400).json({
+          error: 'Cannot cancel order - delivery partner already assigned. Contact support and we will help.',
+          code: 'DRIVER_ASSIGNED',
+        });
       }
       const order = await databaseService.cancelOrder(orderId);
       res.json({

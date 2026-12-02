@@ -228,13 +228,22 @@ async function demoteRiderIfDocsIncomplete(
   return patch;
 }
 
-// Throttle: check for missed orders at most once per 5 minutes per driver
+// Throttle: check for missed orders at most once a minute per driver. It was
+// five minutes, and going online counted as a check even when the rider had
+// no location yet (so nothing could be offered), which then blocked the real
+// check on their first location post for five minutes.
+const DISPATCH_CHECK_INTERVAL_MS = 60 * 1000;
 const lastDispatchCheck = new Map<string, number>();
 function shouldCheckDispatch(driverId: string): boolean {
   const last = lastDispatchCheck.get(driverId) ?? 0;
-  if (Date.now() - last < 5 * 60 * 1000) return false;
+  if (Date.now() - last < DISPATCH_CHECK_INTERVAL_MS) return false;
   lastDispatchCheck.set(driverId, Date.now());
   return true;
+}
+/** Runs the check; if the rider had no fresh location, it does not count, so the next location post checks again. */
+async function checkDispatchFor(driverId: string): Promise<void> {
+  const hadLocation = await dispatchReadyOrdersToDriver(driverId);
+  if (!hadLocation) lastDispatchCheck.delete(driverId);
 }
 
 // Extend Request to carry the authenticated rider's ID
@@ -300,7 +309,8 @@ async function loadRiderCodOrder(
   if (error) throw error;
   if (!order) return { status: 404, error: 'Order not found or not assigned to you' };
   const o = order as CodOrder;
-  if (opts.mustBeOutForDelivery && o.status !== 'order_picked_up') {
+  // 'in_transit' is the same stage under another name (an admin can set it); it must not block the delivery.
+  if (opts.mustBeOutForDelivery && o.status !== 'order_picked_up' && o.status !== 'in_transit') {
     return { status: 409, error: 'Collect payment once every store has been picked up.' };
   }
   const amountDue = await cashToCollect(o);
@@ -666,7 +676,7 @@ export class DeliveryPartnerController {
       // When going online, check for any ready_for_pickup orders this driver missed
       if (is_online) {
         lastDispatchCheck.set(req.riderId!, Date.now());
-        runInBackground('dispatchReadyOrdersToDriver', () => dispatchReadyOrdersToDriver(req.riderId!));
+        runInBackground('dispatchReadyOrdersToDriver', () => checkDispatchFor(req.riderId!));
       }
     } catch (err) {
       return sendError(res, 'DeliveryPartnerController.updateStatus', 'Could not update the status', err);
@@ -731,7 +741,7 @@ export class DeliveryPartnerController {
 
       // Throttled: if this driver just came into range of a ready order they missed, offer it to them
       if (shouldCheckDispatch(req.riderId!)) {
-        runInBackground('dispatchReadyOrdersToDriver', () => dispatchReadyOrdersToDriver(req.riderId!));
+        runInBackground('dispatchReadyOrdersToDriver', () => checkDispatchFor(req.riderId!));
       }
     } catch (err) {
       return sendError(res, 'DeliveryPartnerController.updateLocation', 'Could not update the location', err);
@@ -867,7 +877,36 @@ export class DeliveryPartnerController {
         // skipping another at a page boundary. (Rider "Past" paging, 2026-10-02.)
         .order('id', { ascending: false });
       if (limit != null) ordersQuery = ordersQuery.range(offset, offset + limit - 1);
-      const { data: rows } = await ordersQuery;
+      // An order is this rider's when customer_orders.assigned_driver_id says so; that is what pickup,
+      // delivery and cash collection all check. The list goes by the store rows instead, so an order
+      // whose store rows missed the rider's id (a manual status change, a failed write) was assigned
+      // to them yet missing from their app. Read those alongside (same round trip) and add any.
+      const checkAssigned = statusParam !== 'completed' && offset === 0;
+      const [{ data: matched, error: ordersError }, assignedRes] = await Promise.all([
+        ordersQuery,
+        checkAssigned
+          ? supabaseAdmin
+              .from('customer_orders')
+              .select('id, order_code, status, total_amount, delivery_address, delivery_latitude, delivery_longitude, placed_at, notes, store_orders(store_id)')
+              .eq('assigned_driver_id', req.riderId!)
+              .in('status', dbStatuses)
+              .order('placed_at', { ascending: false })
+              .limit(20)
+          : Promise.resolve({ data: [] as any[], error: null }),
+      ]);
+      // A failed read used to come back as "no orders": the rider saw an empty list while holding one.
+      if (ordersError) throw ordersError;
+      let rows: any[] = (matched as any[]) ?? [];
+      if (checkAssigned) {
+        const { data: assigned, error: assignedError } = assignedRes as { data: any[] | null; error: any };
+        if (assignedError) throw assignedError;
+        const have = new Set(rows.map((r) => r.id));
+        const missing = ((assigned as any[]) ?? []).filter((o) => !have.has(o.id));
+        if (missing.length) {
+          console.warn('[getOrders] orders assigned to the rider but missing from their store rows:', missing.map((o) => o.id));
+          rows = [...missing, ...rows];
+        }
+      }
 
       if (!rows?.length) {
         return res.json({ success: true, orders: [] });
@@ -1171,6 +1210,24 @@ export class DeliveryPartnerController {
         return res.status(403).json({ error: 'Your account is not yet approved by admin.' });
       }
 
+      // Handover check: every store on this order must have had its pickup
+      // code entered (verify-code marks that store's allocation picked_up).
+      // This endpoint took no code at all, so a rider could mark an order
+      // picked up without the shopkeeper handing anything over.
+      const { data: stops, error: stopsError } = await supabaseAdmin
+        .from('order_store_allocations')
+        .select('id, status')
+        .eq('order_id', orderId)
+        .eq('status', 'accepted');
+      if (stopsError) throw stopsError;
+      if (stops && stops.length > 0) {
+        return res.status(409).json({
+          error: 'Ask the shopkeeper for the 4-digit pickup code and enter it for each store before marking the order picked up.',
+          code: 'PICKUP_CODE_REQUIRED',
+          stores_waiting: stops.length,
+        });
+      }
+
       // Ownership-filtered: only the rider assigned to this order can mark it
       // picked up — and only from the assigned/picking stage, so this legacy
       // endpoint can no longer resurrect a cancelled or delivered order
@@ -1266,7 +1323,8 @@ export class DeliveryPartnerController {
         .update({ status: 'order_delivered', updated_at: new Date().toISOString() })
         .eq('id', orderId)
         .eq('assigned_driver_id', riderId)
-        .eq('status', 'order_picked_up')
+        // 'in_transit' too: an order an admin moved there could otherwise never be delivered.
+        .in('status', ['order_picked_up', 'in_transit'])
         .select('id');
 
       if (error) throw error;

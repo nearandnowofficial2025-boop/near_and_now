@@ -53,7 +53,7 @@ export async function getState(): Promise<ContingencyState> {
 // database triggers are the real block; this only makes the refusal a clean
 // message instead of a failed insert, so a few seconds of staleness is fine.
 let cachedActive: { value: boolean; at: number } | null = null;
-const ACTIVE_CACHE_MS = 5_000;
+const ACTIVE_CACHE_MS = 20_000;
 
 /** True while a shutdown is on. Never throws: on any error it answers false and the database trigger decides. */
 export async function isShutdownActive(): Promise<boolean> {

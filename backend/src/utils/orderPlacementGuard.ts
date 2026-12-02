@@ -1,0 +1,66 @@
+import { createHash } from 'crypto';
+import { supabaseAdmin } from '../config/database.js';
+
+/**
+ * One checkout, one order (migration 20261202000000_order_placement_claims).
+ *
+ * The customer app stops waiting for "Place order" after 30 seconds and asks
+ * the customer to try again while the first attempt may still be running, so
+ * two attempts for the same cart could both place an order. A claim is taken
+ * before placing: the second attempt does not get it, waits for the first to
+ * finish and is answered with the first one's order.
+ *
+ * If the claims table is not there yet (migration not applied) or the
+ * database errors, the guard reports 'unavailable' and checkout proceeds as it
+ * did before: an order is never refused because the guard is broken.
+ */
+
+export type Claim =
+  | { state: 'claimed' }
+  | { state: 'held'; orderId: string | null }
+  | { state: 'unavailable' };
+
+/**
+ * What makes two attempts "the same checkout": the app's Idempotency-Key when
+ * it sends one, otherwise the cart itself (what, how many, how much, how paid).
+ */
+export function claimKeyFor(body: any, idempotencyHeader: unknown): string {
+  const header = typeof idempotencyHeader === 'string' ? idempotencyHeader.trim() : '';
+  if (header.length >= 8 && header.length <= 120 && /^[\w.:-]+$/.test(header)) return `key:${header}`;
+  const items = (Array.isArray(body?.items) ? body.items : [])
+    .map((i: any) => `${i?.master_product_id ?? i?.product_id ?? i?.id ?? i?.name}x${Number(i?.quantity) || 0}`)
+    .sort();
+  const cart = JSON.stringify({ items, total: Math.round(Number(body?.order_total) || 0), pay: body?.payment_method ?? null });
+  return `cart:${createHash('sha256').update(cart).digest('hex').slice(0, 40)}`;
+}
+
+export async function claimOrderPlacement(customerId: string, key: string): Promise<Claim> {
+  try {
+    const { data, error } = await supabaseAdmin.rpc('claim_order_placement', { p_customer_id: customerId, p_claim_key: key });
+    if (error) throw error;
+    const row = (Array.isArray(data) ? data[0] : data) as { out_claimed: boolean; out_order_id: string | null } | null;
+    if (!row) return { state: 'unavailable' };
+    return row.out_claimed ? { state: 'claimed' } : { state: 'held', orderId: row.out_order_id ?? null };
+  } catch (err) {
+    console.warn('[orderPlacementGuard] claim unavailable, placing without it:', err instanceof Error ? err.message : err);
+    return { state: 'unavailable' };
+  }
+}
+
+/** The order another attempt placed under this claim, once it has. */
+export async function claimedOrderId(customerId: string, key: string): Promise<string | null> {
+  const { data } = await supabaseAdmin.from('order_placement_claims').select('order_id').eq('customer_id', customerId).eq('claim_key', key).maybeSingle();
+  return (data as { order_id: string | null } | null)?.order_id ?? null;
+}
+
+/** Records the order this claim produced, so a repeat of the same checkout is answered with it. */
+export async function completeOrderPlacement(customerId: string, key: string, orderId: string): Promise<void> {
+  const { error } = await supabaseAdmin.from('order_placement_claims').update({ order_id: orderId }).eq('customer_id', customerId).eq('claim_key', key);
+  if (error) console.error('[orderPlacementGuard] could not record the order on its claim:', error.message);
+}
+
+/** The attempt failed: let the customer try again straight away. */
+export async function releaseOrderPlacement(customerId: string, key: string): Promise<void> {
+  const { error } = await supabaseAdmin.from('order_placement_claims').delete().eq('customer_id', customerId).eq('claim_key', key).is('order_id', null);
+  if (error) console.error('[orderPlacementGuard] could not release the claim:', error.message);
+}
