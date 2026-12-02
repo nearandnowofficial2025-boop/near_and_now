@@ -413,41 +413,14 @@ export class DatabaseService {
   }
 
   /**
-   * `allowDriverAssigned` is the admin override (orders.controller.ts
-   * updateOrderStatus): it cancels even when a rider already has the order,
-   * and tells that rider. Customer and automatic cancels never pass it.
+   * Sends back whatever a cancelled order still owes its customer, across
+   * every payment the money sits in. Returns how much went back just now.
+   * A leg that fails is logged and skipped: the caller reads the order again
+   * to see what is still owed. Used by cancelOrder, and by the admin "refund"
+   * action for an order that was cancelled but whose refund did not go through.
    */
-  async cancelOrder(orderId: string, opts: { reason?: string; allowDriverAssigned?: boolean } = {}) {
-    console.log('Attempting to cancel order:', orderId, opts.reason ? `(${opts.reason})` : '');
-
-    // The database state change is one atomic Postgres function now
-    // (cancel_customer_order, migration 20261002000000 — backlog item 4). It
-    // used to be five separate statements from here, so a concurrent rider
-    // accept could land mid-way and leave the order half-cancelled. Refunds,
-    // coupon release and notifications below call external services, so they
-    // still run here, after the cancellation has committed.
-    const { order: customerOrder, storeIds: cancelledStoreIds } = await this.cancelOrderState(orderId, opts.allowDriverAssigned === true);
-    const data = customerOrder;
-
-    // Refund whatever's still owed — total_amount minus anything already
-    // refunded (e.g. a prior per-item "unavailable" refund, which sets
-    // payment_status to 'partially_refunded', not 'paid'; the old check only
-    // matched 'paid' so cancelling after a partial refund silently refunded
-    // nothing for the remainder).
-    //
-    // The money may sit in more than one Razorpay payment (2026-10-04 audit):
-    //  * the main payment captured only the UPI share of a split cash/UPI
-    //    order, and only total_amount minus any paid add-ons otherwise;
-    //  * each paid add-items request (order_addition_requests) has its own
-    //    payment for just its delta.
-    // Refunding total_amount against the main payment alone made Razorpay
-    // reject the refund outright (amount above what that payment captured), so
-    // the customer got nothing back. Refund each leg up to what it captured.
-    //
-    // Add-on payments are refunded whatever the main order's payment method:
-    // a cash-on-delivery order can carry add-ons paid online, and gating the
-    // whole block on payment_status 'paid' (which a COD order never is) kept
-    // that money on cancellation. (2026-10-04 review follow-up)
+  private async refundWhatIsOwed(orderId: string, customerOrder: any, reasonText?: string): Promise<number> {
+    let refundedNow = 0;
     const alreadyRefunded = Number(customerOrder?.refunded_amount || 0);
     const mainIsPaid =
       customerOrder?.payment_status === 'paid' || customerOrder?.payment_status === 'partially_refunded';
@@ -457,7 +430,7 @@ export class DatabaseService {
       .select('razorpay_payment_id, subtotal_amount')
       .eq('customer_order_id', orderId)
       .eq('status', 'paid');
-    if (additionsErr) console.error('cancelOrder: could not read paid add-ons (they will not be refunded automatically):', additionsErr, { orderId });
+    if (additionsErr) console.error('refundWhatIsOwed: could not read paid add-ons (they will not be refunded automatically):', additionsErr, { orderId });
     const additionLegs = ((paidAdditions || []) as Array<{ razorpay_payment_id: string | null; subtotal_amount: number | string }>)
       .filter((a) => !!a.razorpay_payment_id)
       .map((a) => ({ paymentId: a.razorpay_payment_id as string, captured: Number(a.subtotal_amount) || 0 }));
@@ -484,8 +457,7 @@ export class DatabaseService {
       const mainLegCap = Math.max(0, mainCaptured - alreadyRefunded);
 
       let toRefund = remainingToRefund;
-      let refundedNow = 0;
-      const reason = opts.reason ?? 'Order cancelled by customer';
+      const reason = reasonText ?? 'Order cancelled by customer';
       const { paymentService } = await import('./payment.service.js');
 
       const refundLeg = async (paymentId: string, cap: number) => {
@@ -560,6 +532,69 @@ export class DatabaseService {
         }
       }
     }
+    return refundedNow;
+  }
+
+  /**
+   * Admin retry of a cancelled order's refund (the order shows as cancelled
+   * and still paid). Only for cancelled orders: a live order is refunded by
+   * cancelling it.
+   */
+  async refundCancelledOrder(orderId: string, reason = 'Refund issued by admin') {
+    const { data: order, error } = await supabaseAdmin.from('customer_orders').select('*').eq('id', orderId).maybeSingle();
+    if (error) throw error;
+    if (!order) throw new AppError('Order not found', 404);
+    if (order.status !== 'order_cancelled') throw new AppError('Only a cancelled order can be refunded here. Cancel the order to refund it.', 409);
+    const refunded = await this.refundWhatIsOwed(orderId, order, reason);
+    const { data: after } = await supabaseAdmin.from('customer_orders').select('payment_status, refunded_amount, total_amount').eq('id', orderId).maybeSingle();
+    if (refunded > 0) {
+      const { error: historyErr } = await supabaseAdmin.from('order_status_history').insert({
+        customer_order_id: orderId,
+        status: 'order_cancelled',
+        notes: `${reason}: ₹${Math.round(refunded * 100) / 100} refunded`,
+      });
+      if (historyErr) console.error('refundCancelledOrder: history insert failed (non-fatal):', historyErr, { orderId });
+    }
+    return { refunded, payment_status: after?.payment_status ?? order.payment_status, refunded_amount: Number(after?.refunded_amount ?? order.refunded_amount ?? 0), total_amount: Number(order.total_amount || 0) };
+  }
+
+  /**
+   * `allowDriverAssigned` is the admin override (orders.controller.ts
+   * updateOrderStatus): it cancels even when a rider already has the order,
+   * and tells that rider. Customer and automatic cancels never pass it.
+   */
+  async cancelOrder(orderId: string, opts: { reason?: string; allowDriverAssigned?: boolean } = {}) {
+    console.log('Attempting to cancel order:', orderId, opts.reason ? `(${opts.reason})` : '');
+
+    // The database state change is one atomic Postgres function now
+    // (cancel_customer_order, migration 20261002000000 — backlog item 4). It
+    // used to be five separate statements from here, so a concurrent rider
+    // accept could land mid-way and leave the order half-cancelled. Refunds,
+    // coupon release and notifications below call external services, so they
+    // still run here, after the cancellation has committed.
+    const { order: customerOrder, storeIds: cancelledStoreIds } = await this.cancelOrderState(orderId, opts.allowDriverAssigned === true);
+    const data = customerOrder;
+
+    // Refund whatever's still owed — total_amount minus anything already
+    // refunded (e.g. a prior per-item "unavailable" refund, which sets
+    // payment_status to 'partially_refunded', not 'paid'; the old check only
+    // matched 'paid' so cancelling after a partial refund silently refunded
+    // nothing for the remainder).
+    //
+    // The money may sit in more than one Razorpay payment (2026-10-04 audit):
+    //  * the main payment captured only the UPI share of a split cash/UPI
+    //    order, and only total_amount minus any paid add-ons otherwise;
+    //  * each paid add-items request (order_addition_requests) has its own
+    //    payment for just its delta.
+    // Refunding total_amount against the main payment alone made Razorpay
+    // reject the refund outright (amount above what that payment captured), so
+    // the customer got nothing back. Refund each leg up to what it captured.
+    //
+    // Add-on payments are refunded whatever the main order's payment method:
+    // a cash-on-delivery order can carry add-ons paid online, and gating the
+    // whole block on payment_status 'paid' (which a COD order never is) kept
+    // that money on cancellation. (2026-10-04 review follow-up)
+    await this.refundWhatIsOwed(orderId, customerOrder, opts.reason);
 
     // cancel_customer_order() writes no order_status_history row, so the
     // customer's timeline was missing the cancellation. (2026-10-04 audit)
