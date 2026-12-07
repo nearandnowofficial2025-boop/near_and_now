@@ -1,6 +1,10 @@
 # RazorpayX payouts — implementation checklist
 
-Last updated: 23 Nov 2026. Scope for now: **Dept Store (Test)** only; riders are covered in section 7.
+Last updated: 24 Nov 2026. Scope for now: **Dept Store (Test)** only; riders are covered in section 7.
+
+> **24 Nov — RazorpayX payouts are parked.** Razorpay (ticket #1230937) replied that adding funds through a validated bank account (RazorpayX Lite) is **not supported** for us. Payouts need a **current account with a Razorpay partner bank**, opened through their sales team, and that needs an **annual turnover of ₹5 Cr or more** (NBFCs, NGOs and trusts are not supported at all). Until we qualify — or Razorpay offers another route — stores are paid **directly from our bank**. Sections 2–3 and 6 below only apply once RazorpayX is back on the table.
+>
+> **24 Nov — current account application submitted** (RazorpayX current account with a partner bank). Waiting on Razorpay/the bank; it takes time. Once it's open, payouts are sent straight from the current account — no Lite balance to top up — and `RAZORPAYX_LIVE_ACCOUNT_NUMBER` is the current account's number. See "While the current account is being opened" below.
 
 Legend: ✅ done · ⏳ waiting on someone · ❌ to do
 
@@ -11,7 +15,7 @@ Legend: ✅ done · ⏳ waiting on someone · ❌ to do
 | Area | Status |
 |---|---|
 | RazorpayX business account | ✅ Activated (live mode) |
-| Plan / source account / balance | ⏳ Blocked — "Add account" needs a plan upgrade. Support ticket raised 23 Nov ("Payouts Related") |
+| Plan / source account / balance | ⏳ Current account application submitted 24 Nov (needed instead of Lite funding — ticket #1230937) |
 | Store payout code (bank account) | ✅ Built, deployed, switched **off** (`STORE_PAYOUTS_ENABLED` not set) |
 | Store payout code (UPI ID) | ✅ Built, tested, pushed, deployed; migration applied 23 Nov — shopkeeper app build pending |
 | Dept Store payout details | ❌ None yet (fake bank details cleared 23 Nov) |
@@ -23,7 +27,9 @@ Legend: ✅ done · ⏳ waiting on someone · ❌ to do
 ## 2. RazorpayX account (x.razorpay.com)
 
 - ✅ Business profile: **Activated**.
-- ⏳ **Plan upgrade.** Settings → Banking → "+ Add account" shows *"This feature is not a part of Core Plan"*; the same popup lists **Payouts** as a Core Plan feature. Ticket raised — wait for Razorpay's reply.
+- ⛔ **Plan upgrade / funding.** Razorpay's answer (ticket #1230937): RazorpayX Lite can't be funded from a validated bank account for us; payouts need a current account with a partner bank via their sales team, eligible only at ₹5 Cr+ annual turnover. They asked for MID, merchant type (existing), registered location, business type (partnership firm) and turnover.
+- ❌ **Reply to the ticket** with honest details, and ask (a) whether any other payout route exists at our size and (b) whether **Razorpay Route** (split settlements to vendor bank accounts, a payment-gateway feature) is available to us and on what terms.
+- ✅/❌ The steps below apply only if Razorpay later opens payouts to us.
 - ❌ **Source account.** After the upgrade: Settings → Banking → Add account. Needs account number, IFSC, holder name, "type of account" (own / director), and a cancelled cheque or statement. Approval: up to 3 days. Ask Razorpay whether a partner's own account is accepted (we are a partnership firm).
 - ❌ **Add balance.** Transfer from the validated account (NEFT/IMPS/RTGS) to the RazorpayX Lite account. Shows up in 30–60 min.
 - ❌ **Note the RazorpayX account number** (shown once the balance exists) — needed for `RAZORPAYX_LIVE_ACCOUNT_NUMBER`.
@@ -35,6 +41,29 @@ Legend: ✅ done · ⏳ waiting on someone · ❌ to do
 - ❌ Payment gateway: **QR Codes are not enabled** on the live account (API answers "not found"). Only needed before turning on COD QR collection (`COD_COLLECTION_ENABLED`).
 
 ---
+
+## 2b. While the current account is being opened
+
+Can be done now (doesn't need the current account):
+- ❌ Turn on **2FA** on the Razorpay/RazorpayX login (same merchant account as the live payment gateway).
+- ❌ Decide the **fixed IP** route for API payouts (paid Vercel static IP, or a small proxy with a static IP) — or plan on dashboard payouts at first.
+- ❌ Decide the **approval rule** for payouts (approve each, or e.g. no approval below ₹X).
+- ❌ Decide **commission %** and **hold hours** (`STORE_COMMISSION_PERCENT`, `STORE_PAYOUT_HOLD_HOURS`).
+- ❌ **Shopkeeper app build** with the UPI field; Dept Store enters its real holder name + bank account/UPI in the app; admin approves.
+
+The day the current account is open:
+1. Note the current account number → Vercel Production `RAZORPAYX_LIVE_ACCOUNT_NUMBER`.
+2. Add the fixed IP to the allowlist; set up RazorpayX webhooks (section 2).
+3. `STORE_PAYOUTS_ENABLED=true` → redeploy.
+4. Run the Dept Store test plan (section 6).
+
+## 2a. What to do instead (while RazorpayX is parked)
+
+- ❌ **Pay stores directly** from the firm's bank account (net banking / UPI), the same way riders are paid today.
+- ❌ **Record those payments in the app**: add a "mark as paid" step to admin → Store payouts (amount, date, bank reference/UTR), reusing the existing payout batches so an order can never be paid twice. Not built yet.
+- ❓ **Razorpay Route** (if Razorpay says it's available): each customer's online payment is split and the store's share is settled straight to the store's bank account. Fits a marketplace; works only for online payments (COD stays manual); every store needs a Razorpay linked account (bank + KYC). Significant build — decide after Razorpay's answer.
+- ❓ Other payout providers (e.g. Cashfree Payouts) — eligibility rules not checked yet.
+- ✅ Still worth doing on the RazorpayX/Razorpay login: **turn on 2FA** — it is the same merchant account (MID) as the live payment gateway.
 
 ## 3. Backend / Vercel (Production)
 
