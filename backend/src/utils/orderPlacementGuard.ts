@@ -47,10 +47,23 @@ export async function claimOrderPlacement(customerId: string, key: string): Prom
   }
 }
 
-/** The order another attempt placed under this claim, once it has. */
-export async function claimedOrderId(customerId: string, key: string): Promise<string | null> {
-  const { data } = await supabaseAdmin.from('order_placement_claims').select('order_id').eq('customer_id', customerId).eq('claim_key', key).maybeSingle();
-  return (data as { order_id: string | null } | null)?.order_id ?? null;
+/**
+ * Where another attempt's claim stands: 'placed' with its order, 'pending'
+ * while it is still running, or 'gone' when that attempt failed and released
+ * the claim (the row was deleted). 'gone' matters: the waiting request used to
+ * read it as "still running" and sat out its whole wait before answering 409,
+ * when it could have placed the order itself straight away. A read error is
+ * reported as 'pending' (keep waiting; never place a second order on a guess).
+ */
+export async function claimStatus(
+  customerId: string,
+  key: string
+): Promise<{ state: 'placed'; orderId: string } | { state: 'pending' } | { state: 'gone' }> {
+  const { data, error } = await supabaseAdmin.from('order_placement_claims').select('order_id').eq('customer_id', customerId).eq('claim_key', key).maybeSingle();
+  if (error) return { state: 'pending' };
+  if (!data) return { state: 'gone' };
+  const orderId = (data as { order_id: string | null }).order_id;
+  return orderId ? { state: 'placed', orderId } : { state: 'pending' };
 }
 
 /** Records the order this claim produced, so a repeat of the same checkout is answered with it. */

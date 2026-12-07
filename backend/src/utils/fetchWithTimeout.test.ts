@@ -99,6 +99,7 @@ describe('callers give up on a hung upstream', () => {
     UPSTREAM_TIMEOUTS_MS.google = 100;
     UPSTREAM_TIMEOUTS_MS.expoPush = 100;
     UPSTREAM_TIMEOUTS_MS.razorpay = 100;
+    UPSTREAM_TIMEOUTS_MS.razorpayRead = 100;
     urls.length = 0;
     vi.spyOn(console, 'error').mockImplementation(() => {});
     vi.spyOn(console, 'warn').mockImplementation(() => {});

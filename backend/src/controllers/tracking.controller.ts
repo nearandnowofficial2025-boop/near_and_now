@@ -23,6 +23,15 @@ export class TrackingController {
   async getOrderTracking(req: Request, res: Response) {
     try {
       const { orderId } = req.params;
+      // ?fields=status: the app's "is it paid yet?" polls (every 1.5 s after a
+      // payment, every 8 s on the order page) need two columns. They used to
+      // get the full order with every store order, item and Razorpay's stored
+      // payment record, read and sent on each poll.
+      if (req.query?.fields === 'status') {
+        const light = await databaseService.getOrderStatusOnly(orderId, req.customerId!);
+        if (!light) return res.status(404).json({ error: 'Order not found' });
+        return res.json(light);
+      }
       const tracking = await databaseService.getOrderTracking(orderId, req.customerId!);
 
       if (!tracking) {

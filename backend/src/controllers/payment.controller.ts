@@ -32,7 +32,7 @@ export class PaymentController {
         orderId,
         amount,
         currency
-      });
+      }, orderCtx);
 
       res.json(paymentOrder);
     } catch (error) {
@@ -146,7 +146,7 @@ export class PaymentController {
       // Only now, after every read-only check above passed, actually capture
       // the money — explicitly, so dashboard amount/transactions reflect
       // successful payments.
-      const captureResult = await paymentService.ensurePaymentCaptured(paymentId);
+      const captureResult = await paymentService.ensurePaymentCaptured(paymentId, prelimPayment);
       if (captureResult.status !== 'captured') {
         console.warn('[PAYMENT] Capture did not result in captured status', {
           internalOrderId,
@@ -159,18 +159,25 @@ export class PaymentController {
         });
       }
 
-      // Re-fetch so the persisted gateway response reflects the final captured
-      // state, not the pre-capture snapshot used for validation above.
-      const payment = await paymentService.getPaymentDetails(paymentId) as any;
-      await paymentService.persistGatewayResponse(internalOrderId, payment);
-
       // Idempotent DB update prevents verify + webhook race from double-updating.
+      // First, and on its own: the money is captured, so the one thing that
+      // must happen now is the order becoming 'paid'. Storing Razorpay's
+      // payment record used to run before this and could fail the request
+      // after the capture, leaving a charged customer with an unpaid order.
       await databaseService.updateOrderPaymentStatus(
         internalOrderId,
         'paid',
         paymentId,
         razorpayOrderId
       );
+
+      // The payment as Razorpay reports it after capture, kept for support and
+      // refunds. ensurePaymentCaptured already has it (no third fetch), and it
+      // is stored after the answer goes out: the customer does not wait on it.
+      runInBackground('[PAYMENT] store gateway response', async () => {
+        const payment = captureResult.payment ?? (await paymentService.getPaymentDetails(paymentId));
+        await paymentService.persistGatewayResponse(internalOrderId, payment);
+      });
       console.log('[PAYMENT] Verification end', { internalOrderId, paymentId, razorpayOrderId, status: 'paid' });
 
       // Invoice generation (idempotent) after the response, kept alive on Vercel.

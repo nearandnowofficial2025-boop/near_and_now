@@ -39,7 +39,7 @@ function razorpayRequest(method: string, path: string, body?: object, idempotenc
     method,
     headers,
     body: body ? JSON.stringify(body) : undefined
-  }, UPSTREAM_TIMEOUTS_MS.razorpay).then(({ response, json }) => {
+  }, method === 'GET' ? UPSTREAM_TIMEOUTS_MS.razorpayRead : UPSTREAM_TIMEOUTS_MS.razorpay).then(({ response, json }) => {
     if (!response.ok) throw new RazorpayApiError(json?.error?.description || 'Razorpay API error');
     return json;
   });
@@ -52,18 +52,22 @@ export class PaymentService {
    * so the caller can proceed without attaching a customer. We never want to
    * block a checkout just because saved-tokens bootstrapping failed.
    */
-  private async ensureRazorpayCustomerForOrder(internalOrderId: string): Promise<string | null> {
+  private async ensureRazorpayCustomerForOrder(internalOrderId: string, knownCustomerId?: string | null): Promise<string | null> {
     try {
-      const { data: order, error: orderErr } = await supabaseAdmin
-        .from('customer_orders')
-        .select('customer_id')
-        .eq('id', internalOrderId)
-        .maybeSingle();
-      if (orderErr || !order?.customer_id) {
-        if (orderErr) console.warn('[PAYMENT] Customer lookup (order) failed, proceeding without customer_id', { internalOrderId, error: orderErr });
-        return null;
+      // The caller usually has the order in hand already: no second read of it.
+      let userId = knownCustomerId ?? null;
+      if (!userId) {
+        const { data: order, error: orderErr } = await supabaseAdmin
+          .from('customer_orders')
+          .select('customer_id')
+          .eq('id', internalOrderId)
+          .maybeSingle();
+        if (orderErr || !order?.customer_id) {
+          if (orderErr) console.warn('[PAYMENT] Customer lookup (order) failed, proceeding without customer_id', { internalOrderId, error: orderErr });
+          return null;
+        }
+        userId = order.customer_id as string;
       }
-      const userId = order.customer_id as string;
 
       const { data: user, error: userErr } = await supabaseAdmin
         .from('app_users')
@@ -126,11 +130,14 @@ export class PaymentService {
     orderId: string;
     amount: number;
     currency: string;
-  }) {
+  }, known?: Awaited<ReturnType<typeof databaseService.getOrderPaymentContext>>) {
     if (!RAZORPAY_KEY_ID || !RAZORPAY_KEY_SECRET) {
       throw new Error('Razorpay credentials not configured');
     }
-    const orderCtx = await databaseService.getOrderPaymentContext(data.orderId);
+    // `known`: the order as the controller read it a moment ago for the
+    // ownership check. Reading it again here was a wasted round trip on a
+    // screen where the customer is waiting for the payment sheet to open.
+    const orderCtx = known ?? (await databaseService.getOrderPaymentContext(data.orderId));
     if (!orderCtx) {
       throw new Error('Order not found');
     }
@@ -159,7 +166,7 @@ export class PaymentService {
 
     // Attach a Razorpay customer so remember_customer actually tokenizes the method.
     // Fail-open: if we can't get one, still create the order.
-    const razorpayCustomerId = await this.ensureRazorpayCustomerForOrder(data.orderId);
+    const razorpayCustomerId = await this.ensureRazorpayCustomerForOrder(data.orderId, orderCtx.customer_id);
 
     const orderBody: Record<string, unknown> = {
       amount: trustedAmountPaise,
@@ -480,15 +487,23 @@ export class PaymentService {
    * - If already captured, no-op.
    * - If authorized, capture with authorized amount (paise).
    */
-  async ensurePaymentCaptured(paymentId: string): Promise<{ status: string; amount: number }> {
+  /**
+   * `known` is the payment as the caller has just read it from Razorpay: the
+   * first attempt uses it instead of fetching the same payment again. The
+   * returned `payment` is the payment in its captured state (Razorpay's own
+   * answer to the capture call), so the caller need not fetch it a third time.
+   * Each skipped fetch is a round trip to Razorpay the customer waits through
+   * on the "Verifying…" screen.
+   */
+  async ensurePaymentCaptured(paymentId: string, known?: unknown): Promise<{ status: string; amount: number; payment?: unknown }> {
     for (let attempt = 1; attempt <= 2; attempt++) {
-      const payment = (await this.getPaymentDetails(paymentId)) as any;
+      const payment = (attempt === 1 && known ? known : await this.getPaymentDetails(paymentId)) as any;
       const status = String(payment?.status || '').toLowerCase();
       const amountPaise = Number(payment?.amount || 0);
       console.log('[CAPTURE] Capture pre-check', { paymentId, attempt, status, amountPaise, payment });
 
       if (status === 'captured') {
-        return { status: 'captured', amount: amountPaise };
+        return { status: 'captured', amount: amountPaise, payment };
       }
       if (status !== 'authorized') {
         throw new Error(`Payment is not capturable. Current Razorpay status: ${payment?.status || 'unknown'}`);
@@ -509,7 +524,7 @@ export class PaymentService {
         if (!(error instanceof RazorpayApiError)) throw error;
         const again = (await this.getPaymentDetails(paymentId)) as any;
         if (String(again?.status || '').toLowerCase() === 'captured') {
-          return { status: 'captured', amount: Number(again?.amount || amountPaise) };
+          return { status: 'captured', amount: Number(again?.amount || amountPaise), payment: again };
         }
         throw error;
       }
@@ -518,7 +533,8 @@ export class PaymentService {
       console.log('[CAPTURE] Capture response', { paymentId, attempt, captured });
 
       if (capturedStatus === 'captured') {
-        return { status: capturedStatus, amount: capturedAmount };
+        // The capture call answers with the payment entity itself.
+        return { status: capturedStatus, amount: capturedAmount, payment: captured?.id ? captured : undefined };
       }
       if (attempt === 2) {
         return { status: capturedStatus, amount: capturedAmount };

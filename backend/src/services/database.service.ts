@@ -2350,21 +2350,32 @@ export class DatabaseService {
       throw primary.error;
     }
 
-    // Mirror payment status into customer_payments (1 row per order).
-    await this.upsertCustomerPaymentSnapshot({
-      customer_order_id: orderId,
-      status,
-      razorpay_order_id: razorpayOrderId,
-      razorpay_payment_id: paymentId,
-      transaction_id: paymentId,
-      paid_at: status === 'paid' ? new Date().toISOString() : null
-    });
     console.log('[PAYMENT] DB update success', { orderId, status, paymentId, razorpayOrderId });
 
     if (status === 'paid') {
       // First time this order became visible to its stores — tell them now.
       // (The idempotent-skip above means a retried verify/webhook can't ping twice.)
+      // Queued BEFORE the mirror write below: that write used to be awaited
+      // first, and when it threw, the order was already 'paid' but its shops
+      // were never told — and every retry (verify again, the webhook) then
+      // stopped at the "already paid" return above, so they never were.
       runInBackground('[PAYMENT] notifyStoresOrderPayable', () => this.notifyStoresOrderPayable(orderId));
+    }
+
+    // Mirror payment status into customer_payments (1 row per order). A copy
+    // for reporting: the order row above is the truth, so a failure here is
+    // logged and must not turn a captured payment into an error for the app.
+    try {
+      await this.upsertCustomerPaymentSnapshot({
+        customer_order_id: orderId,
+        status,
+        razorpay_order_id: razorpayOrderId,
+        razorpay_payment_id: paymentId,
+        transaction_id: paymentId,
+        paid_at: status === 'paid' ? new Date().toISOString() : null
+      });
+    } catch (mirrorErr) {
+      console.error('[PAYMENT] customer_payments mirror failed (order row is updated)', { orderId, status, paymentId, error: mirrorErr });
     }
 
     return { success: true };
@@ -2408,6 +2419,24 @@ export class DatabaseService {
    * delivery address/GPS, financials, and assigned rider's name/phone/location
    * just by knowing/observing its id.
    */
+  /**
+   * Just the two columns a "has it changed?" poll needs, for this customer's
+   * own order (same ownership filter as getOrderTracking). One small read.
+   */
+  async getOrderStatusOnly(orderId: string, customerId: string): Promise<{ id: string; status: string; payment_status: string } | null> {
+    const { data, error } = await supabaseAdmin
+      .from('customer_orders')
+      .select('id, status, payment_status')
+      .eq('id', orderId)
+      .eq('customer_id', customerId)
+      .maybeSingle();
+    if (error) {
+      console.error('Error fetching order status:', error);
+      return null;
+    }
+    return (data as { id: string; status: string; payment_status: string } | null) ?? null;
+  }
+
   async getOrderTracking(orderId: string, customerId: string) {
     // The allocation lookup below only needs orderId, so it runs alongside the
     // order read instead of one round trip after it (this is on the 5-10 s

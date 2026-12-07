@@ -1,4 +1,12 @@
-import PDFDocument from 'pdfkit';
+// pdfkit is loaded when an invoice is actually drawn, not when the server
+// starts: it costs ~200 ms to load and every cold start of the API (which is
+// one function for all routes) used to pay that before answering anything,
+// including "place order".
+let pdfkitModule: Promise<typeof import('pdfkit')> | null = null;
+function loadPdfKit(): Promise<typeof import('pdfkit')> {
+  pdfkitModule ??= import('pdfkit').then((m) => (m as unknown as { default: typeof import('pdfkit') }).default ?? m);
+  return pdfkitModule;
+}
 import { supabaseAdmin } from '../config/database.js';
 import { AppError } from '../utils/httpError.js';
 import { isValidGstin, normalizeGstin } from '../utils/gstin.js';
@@ -672,7 +680,8 @@ function r(n: number): string {
 // Customer tax invoice — one page-set per store, plus one fee-breakdown page
 // ---------------------------------------------------------------------------
 
-function generateCustomerPDF(inv: InvoiceData): Promise<Buffer> {
+async function generateCustomerPDF(inv: InvoiceData): Promise<Buffer> {
+  const PDFDocument = await loadPdfKit();
   return new Promise((resolve, reject) => {
     const doc = new PDFDocument({ size: 'A4', margins: { top: 30, bottom: 30, left: 30, right: 30 } });
     const chunks: Buffer[] = [];
@@ -1216,7 +1225,8 @@ function generateCustomerPDF(inv: InvoiceData): Promise<Buffer> {
 // per-store scoping gap this shares with what the customer PDF used to do.
 // ---------------------------------------------------------------------------
 
-function generateStorePDF(inv: InvoiceData): Promise<Buffer> {
+async function generateStorePDF(inv: InvoiceData): Promise<Buffer> {
+  const PDFDocument = await loadPdfKit();
   return new Promise((resolve, reject) => {
     const doc = new PDFDocument({ size: 'A4', margins: { top: 40, bottom: 40, left: 40, right: 40 } });
     const chunks: Buffer[] = [];
@@ -1334,7 +1344,8 @@ function generateStorePDF(inv: InvoiceData): Promise<Buffer> {
   });
 }
 
-function generateDeliveryPDF(inv: InvoiceData): Promise<Buffer> {
+async function generateDeliveryPDF(inv: InvoiceData): Promise<Buffer> {
+  const PDFDocument = await loadPdfKit();
   return new Promise((resolve, reject) => {
     const doc = new PDFDocument({ size: 'A4', margins: { top: 40, bottom: 40, left: 40, right: 40 } });
     const chunks: Buffer[] = [];

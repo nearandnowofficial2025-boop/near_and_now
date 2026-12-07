@@ -232,7 +232,7 @@ describe('ensurePaymentCaptured when a concurrent capture wins', () => {
       return { ok: true, json: async () => ({ id: 'pay_r', amount: 2000, currency: 'INR', status: reads === 1 ? 'authorized' : 'captured' }) };
     }));
 
-    await expect(fresh.ensurePaymentCaptured('pay_r')).resolves.toEqual({ status: 'captured', amount: 2000 });
+    await expect(fresh.ensurePaymentCaptured('pay_r')).resolves.toMatchObject({ status: 'captured', amount: 2000 });
     expect(reads).toBe(2);
   });
 

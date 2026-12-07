@@ -1,4 +1,4 @@
-import { claimKeyFor, claimOrderPlacement, claimedOrderId, completeOrderPlacement, releaseOrderPlacement } from '../utils/orderPlacementGuard.js';
+import { claimKeyFor, claimOrderPlacement, claimStatus, completeOrderPlacement, releaseOrderPlacement } from '../utils/orderPlacementGuard.js';
 import { isShutdownActive, SHUTDOWN_CUSTOMER_MESSAGE } from '../services/contingency.service.js';
 import { Request, Response } from 'express';
 import { randomInt } from 'crypto';
@@ -91,23 +91,33 @@ export class OrdersController {
       // first is still running waits for it and gets the first one's order.
       const customerId = req.customerId as string;
       const claimKey = claimKeyFor(body, req.headers?.['idempotency-key']);
-      const claim = await claimOrderPlacement(customerId, claimKey);
+      let claim = await claimOrderPlacement(customerId, claimKey);
       if (claim.state === 'held') {
         let orderId = claim.orderId;
         for (let i = 0; !orderId && i < HELD_CLAIM_POLLS; i++) {
           await new Promise((resolve) => setTimeout(resolve, HELD_CLAIM_POLL_MS));
-          orderId = await claimedOrderId(customerId, claimKey);
+          const status = await claimStatus(customerId, claimKey);
+          if (status.state === 'placed') orderId = status.orderId;
+          if (status.state === 'gone') {
+            // The first attempt failed and gave the claim back: this request
+            // takes it and places the order now instead of waiting out the loop.
+            claim = await claimOrderPlacement(customerId, claimKey);
+            if (claim.state === 'held') orderId = claim.orderId;
+            else break;
+          }
         }
-        if (!orderId) {
+        if (claim.state === 'held' && !orderId) {
           return res.status(409).json({
             error: 'Your order is already being placed. Check My Orders in a moment before trying again.',
             code: 'ORDER_IN_PROGRESS',
           });
         }
-        const order = await databaseService.placeCheckoutOrder(body, { ...client, knownDuplicateOrderId: orderId });
-        // That order had been cancelled, so this placed a new one: the claim now stands for it.
-        if (order.id !== orderId) await completeOrderPlacement(customerId, claimKey, order.id);
-        return res.status(201).json(order);
+        if (claim.state === 'held' && orderId) {
+          const order = await databaseService.placeCheckoutOrder(body, { ...client, knownDuplicateOrderId: orderId });
+          // That order had been cancelled, so this placed a new one: the claim now stands for it.
+          if (order.id !== orderId) await completeOrderPlacement(customerId, claimKey, order.id);
+          return res.status(201).json(order);
+        }
       }
 
       let order;

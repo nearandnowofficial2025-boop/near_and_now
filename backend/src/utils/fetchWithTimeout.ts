@@ -15,13 +15,20 @@
  *  - google:   interactive lookups (autocomplete, geocode, directions, roads) —
  *              normally well under a second.
  *  - expoPush: background notification sends; never awaited by a user request.
- *  - razorpay: deliberately generous. Some calls move money (capture, refund) and
- *              aborting one that would have succeeded is worse than waiting.
+ *  - razorpay: calls that move money or create something (capture, refund,
+ *              order). Aborting one that would have succeeded is worse than
+ *              waiting, but 30 s each, several in a row, ran past both the
+ *              app's own 30 s wait and the function's 60 s limit: the customer
+ *              saw a timeout while the server was still working. 20 s.
+ *  - razorpayRead: plain reads (fetch a payment / an order). Nothing is lost
+ *              by giving up: the caller fails, the app's reconcile poll and
+ *              the webhook finish the job.
  */
 export const UPSTREAM_TIMEOUTS_MS = {
   google: 8_000,
   expoPush: 10_000,
-  razorpay: 30_000,
+  razorpay: 20_000,
+  razorpayRead: 10_000,
 };
 
 export class UpstreamTimeoutError extends Error {

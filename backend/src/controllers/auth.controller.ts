@@ -1,6 +1,5 @@
 import { Request, Response } from 'express';
 import crypto from 'crypto';
-import twilio from 'twilio';
 import { supabaseAdmin } from '../config/database.js';
 import { databaseService } from '../services/database.service.js';
 import { notificationService } from '../services/notification.service.js';
@@ -61,13 +60,19 @@ const accountSid = process.env.TWILIO_ACCOUNT_SID;
 const authToken = process.env.TWILIO_AUTH_TOKEN;
 const serviceSid = process.env.TWILIO_SERVICE_SID;
 
-// Only initialize Twilio client if credentials are provided
-let client: ReturnType<typeof twilio> | null = null;
-if (accountSid && authToken && accountSid.startsWith('AC')) {
-  client = twilio(accountSid, authToken);
-  console.log('✅ Twilio client initialized');
-} else {
+// The Twilio SDK is loaded on the first OTP request, not when the server
+// starts: it costs ~200 ms to load, and every cold start of the API (one
+// function for all routes) used to pay that before answering anything.
+type TwilioClient = ReturnType<typeof import('twilio')>;
+const twilioConfigured = !!(accountSid && authToken && accountSid.startsWith('AC'));
+if (!twilioConfigured) {
   console.warn('⚠️ Twilio credentials not configured - OTP features will be disabled');
+}
+let twilioClient: Promise<TwilioClient> | null = null;
+function getTwilioClient(): Promise<TwilioClient | null> {
+  if (!twilioConfigured) return Promise.resolve(null);
+  twilioClient ??= import('twilio').then((m) => m.default(accountSid as string, authToken as string));
+  return twilioClient;
 }
 
 export class AuthController {
@@ -90,6 +95,7 @@ export class AuthController {
       }
 
       // Check if Twilio is configured
+      const client = await getTwilioClient();
       if (!client) {
         return res.status(503).json({
           error: 'OTP service not configured',
@@ -142,6 +148,7 @@ export class AuthController {
         verificationStatus = isValidReviewOtp(String(phone), String(otp)) ? 'approved' : 'pending';
         console.info(`[review-login] verify-otp for review account: ${verificationStatus}`);
       } else {
+        const client = await getTwilioClient();
         if (!client) {
           return res.status(503).json({
             error: 'OTP service not configured',
