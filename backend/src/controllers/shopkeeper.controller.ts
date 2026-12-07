@@ -716,7 +716,13 @@ export class ShopkeeperController {
   }
 }
 
-const STALE_ALLOCATION_MS = 5 * 60 * 1000; // 5 minutes
+/**
+ * A shop that has not answered by now loses the order. Same 2 minutes as OFFER_WINDOW_MS below (declared
+ * later, so not referenced here) and as the shopkeeper app's countdown (AnswerTimeLeft). It stayed at 5
+ * minutes when the offer window moved to 2, so an order no shop answered stayed open 3 minutes after the
+ * shops' countdown ended (B7, docs/bug-register-2026-12.md).
+ */
+const STALE_ALLOCATION_MS = 2 * 60 * 1000;
 const WATCHDOG_THROTTLE_MS = 10 * 1000; // matches the customer app's ~5s tracking poll with headroom
 const expireCheckThrottle = new KeyedThrottle(WATCHDOG_THROTTLE_MS);
 // Watchdog throttles are keyed by order *and* caller: the throttle runs before

@@ -1375,6 +1375,13 @@ export class DeliveryPartnerController {
         }
       } catch { /* non-critical */ }
 
+      // The tax invoice, now that every store has handed its part over and the contents are final.
+      // It used to be attempted at payment, before any store had accepted, and always failed there (B6).
+      // A miss here is still written the first time anyone opens the invoice.
+      runInBackground(`[INVOICE] generate on delivery ${orderId}`, () =>
+        import('../services/invoice.service.js').then(({ invoiceService }) => invoiceService.generateForOrder(orderId))
+      );
+
       res.json({ success: true });
     } catch (err) {
       return sendError(res, 'DeliveryPartnerController.markDelivered', 'Could not update delivery status', err);

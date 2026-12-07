@@ -233,6 +233,17 @@ export function platformGstin(): string {
 // refunded status — because a real transaction took place.
 const SETTLED_PAYMENT_STATUSES = new Set(['paid', 'partially_refunded', 'refunded']);
 
+/** Order still with the stores (docs/order-status-sequence.md steps 1–5, plus legacy names): its contents can still change. */
+const ORDER_STATUSES_BEFORE_HANDOVER = new Set([
+  'pending',
+  'pending_at_store',
+  'store_accepted',
+  'preparing_order',
+  'ready_for_pickup',
+  'delivery_partner_assigned',
+  'picking_up',
+]);
+
 /**
  * Invoices used to be generated for any order on first access (every
  * GET /api/invoices/order/:id/* route auto-generates when no PDF exists), with
@@ -247,6 +258,12 @@ const SETTLED_PAYMENT_STATUSES = new Set(['paid', 'partially_refunded', 'refunde
  * before generation is ever attempted. (Backlog item 14, fixed 2026-10-01.)
  */
 export function assertOrderInvoiceable(order: { status?: string | null; payment_status?: string | null; payment_method?: string | null }): void {
+  // Not while the order is still being placed with stores or picked up: an invoice is final once
+  // written (generateForOrder skips an existing header, items and PDFs), and a split order's second
+  // store may not have accepted yet, so its items would be left off for good (B6, docs/bug-register-2026-12.md).
+  if (ORDER_STATUSES_BEFORE_HANDOVER.has(String(order.status || ''))) {
+    throw new AppError('The invoice is ready once the order has been picked up', 409);
+  }
   const isCod = String(order.payment_method || '').toLowerCase() === 'cod';
   if (isCod) {
     if (order.status === 'order_cancelled') {

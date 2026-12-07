@@ -253,13 +253,7 @@ export class WalletController {
         await databaseService.notifyStoresOrderPayable(orderId);
       });
 
-      // Fire-and-forget invoice generation (idempotent) — same as the
-      // Razorpay webhook's payment.captured handler.
-      runInBackground(`[INVOICE] wallet-payment invoice for ${orderId}`, async () => {
-        const { invoiceService } = await import('../services/invoice.service.js');
-        await invoiceService.generateForOrder(orderId);
-      });
-
+      // No invoice here: the order has no store orders until stores accept it. It is written on delivery (B6).
       res.json({ success: true, balance: newBalance });
     } catch (error) {
       return sendError(res, 'WalletController.payOrderWithWallet', 'Could not pay with wallet', error, undefined, { success: false });

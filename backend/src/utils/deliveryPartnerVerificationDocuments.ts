@@ -9,7 +9,12 @@ export type DocType = (typeof DOC_TYPES)[number];
 
 export const VERIFICATION_DOCS_BUCKET = 'delivery-partner-documents';
 
-export const MAX_DOC_SIZE_BYTES = 5 * 1024 * 1024; // 5 MB
+/**
+ * 4 MB, not 5: documents arrive as a multipart POST to the Vercel function, and Vercel refuses any
+ * request body over 4.5 MB before this code runs, answering with a non-JSON 413 that the apps showed
+ * as "Failed to save document" (R1, docs/bug-register-2026-12.md). 4 MB leaves room for the form fields.
+ */
+export const MAX_DOC_SIZE_BYTES = 4 * 1024 * 1024; // 4 MB
 
 export const ALLOWED_DOC_MIME_TYPES: Record<string, string> = {
   'image/jpeg': 'jpg',

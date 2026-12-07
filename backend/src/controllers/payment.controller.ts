@@ -1,7 +1,6 @@
 import { Request, Response } from 'express';
 import { RazorpayApiError, paymentService } from '../services/payment.service.js';
 import { databaseService } from '../services/database.service.js';
-import { invoiceService } from '../services/invoice.service.js';
 import { supabaseAdmin } from '../config/database.js';
 import { sendError } from '../utils/httpError.js';
 import { runInBackground } from '../utils/background.js';
@@ -180,11 +179,8 @@ export class PaymentController {
       });
       console.log('[PAYMENT] Verification end', { internalOrderId, paymentId, razorpayOrderId, status: 'paid' });
 
-      // Invoice generation (idempotent) after the response, kept alive on Vercel.
-      runInBackground(`[INVOICE] generate for order ${internalOrderId}`, () =>
-        invoiceService.generateForOrder(internalOrderId)
-      );
-
+      // No invoice here: an online order is paid before any store accepts it, so it has no store
+      // orders yet. The invoice is written when the order is delivered (B6, docs/bug-register-2026-12.md).
       res.json({ success: true, message: 'Payment verified successfully' });
     } catch (error) {
       console.error('[PAYMENT] Error verifying payment:', error);

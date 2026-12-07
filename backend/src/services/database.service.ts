@@ -95,63 +95,47 @@ export class DatabaseService {
     return false;
   }
 
+  /**
+   * The order as the payment flow needs it. customer_orders has no
+   * razorpay_order_id column (the Razorpay order id lives on customer_payments):
+   * selecting it made this query always fail and fall back to one without
+   * `notes`, so split_upi_amount was always null and a split cash + UPI order
+   * was charged its full total (B5, docs/bug-register-2026-12.md).
+   */
   async getOrderPaymentContext(orderId: string): Promise<{
     id: string;
     customer_id: string;
     total_amount: number;
     payment_status: string;
     status: string;
-    razorpay_order_id: string | null;
     razorpay_payment_id: string | null;
     split_upi_amount: number | null;
   } | null> {
-    const primary = await supabaseAdmin
+    const { data, error } = await supabaseAdmin
       .from('customer_orders')
-      .select('id, customer_id, total_amount, payment_status, status, razorpay_order_id, razorpay_payment_id, notes')
+      .select('id, customer_id, total_amount, payment_status, status, razorpay_payment_id, notes')
       .eq('id', orderId)
       .maybeSingle();
-    if (!primary.error) {
-      const row = primary.data as {
-        id: string;
-        customer_id: string;
-        total_amount: number;
-        payment_status: string;
-        status: string;
-        razorpay_order_id: string | null;
-        razorpay_payment_id: string | null;
-        notes: string | null;
-      } | null;
-      if (!row) return null;
-      let split_upi_amount: number | null = null;
-      if (row.notes) {
-        try {
-          const parsed = JSON.parse(row.notes);
-          if (typeof parsed?.split_upi_amount === 'number') split_upi_amount = parsed.split_upi_amount;
-        } catch { /* notes is plain text, not JSON */ }
-      }
-      return { ...row, split_upi_amount };
+    if (error) throw error;
+    const row = data as {
+      id: string;
+      customer_id: string;
+      total_amount: number;
+      payment_status: string;
+      status: string;
+      razorpay_payment_id: string | null;
+      notes: string | null;
+    } | null;
+    if (!row) return null;
+    let split_upi_amount: number | null = null;
+    if (row.notes) {
+      try {
+        const parsed = JSON.parse(row.notes);
+        if (typeof parsed?.split_upi_amount === 'number') split_upi_amount = parsed.split_upi_amount;
+      } catch { /* notes is plain text, not JSON */ }
     }
-    // Backward compatibility if razorpay_order_id column is not yet migrated.
-    if (this.isMissingColumnError(primary.error, 'razorpay_order_id')) {
-      const fallback = await supabaseAdmin
-        .from('customer_orders')
-        .select('id, customer_id, total_amount, payment_status, status, razorpay_payment_id')
-        .eq('id', orderId)
-        .maybeSingle();
-      if (fallback.error) throw fallback.error;
-      if (!fallback.data) return null;
-      return {
-        id: (fallback.data as any).id,
-        customer_id: (fallback.data as any).customer_id,
-        total_amount: Number((fallback.data as any).total_amount || 0),
-        payment_status: String((fallback.data as any).payment_status || 'pending'),
-        status: String((fallback.data as any).status || ''),
-        razorpay_order_id: null,
-        razorpay_payment_id: (fallback.data as any).razorpay_payment_id ?? null,
-        split_upi_amount: null
-      };
-    }
-    throw primary.error;
+    const { notes: _notes, ...rest } = row;
+    return { ...rest, split_upi_amount };
   }
 
   async updateOrderPaymentGatewayResponse(orderId: string, response: unknown): Promise<void> {
@@ -1950,12 +1934,14 @@ export class DatabaseService {
   }
 
   async getDeliveryAgents(partnerId: string) {
+    // delivery_partners is keyed by user_id; it has no `id` column, so selecting
+    // or filtering on `id` made this endpoint answer 500 every time (B14).
     let query = supabaseAdmin
       .from('delivery_partners')
-      .select('id, user_id, name, phone, vehicle_number, status, expo_push_token, created_at');
+      .select('user_id, name, phone, vehicle_number, status, expo_push_token, created_at');
 
     if (partnerId) {
-      query = query.eq('id', partnerId);
+      query = query.eq('user_id', partnerId);
     }
 
     const { data, error } = await query;
@@ -2293,9 +2279,11 @@ export class DatabaseService {
     // (2026-10-04 audit)
     if (status === 'paid' && current.status === 'order_cancelled') {
       console.error('CRITICAL [PAYMENT] payment captured for an already-cancelled order — flagged for refund', { orderId, paymentId, razorpayOrderId });
+      // Only razorpay_payment_id: customer_orders has no razorpay_order_id column, and writing it made this
+      // update fail, so the payment was never recorded on the order and the refund could not find it (B5).
       const { error: idErr } = await supabaseAdmin
         .from('customer_orders')
-        .update({ razorpay_payment_id: paymentId ?? null, razorpay_order_id: razorpayOrderId ?? current.razorpay_order_id ?? null, updated_at: new Date().toISOString() })
+        .update({ razorpay_payment_id: paymentId ?? null, updated_at: new Date().toISOString() })
         .eq('id', orderId);
       if (idErr) console.error('[PAYMENT] could not record payment id on cancelled order:', idErr, { orderId });
       const amount = Number(current.total_amount || 0);
@@ -2319,35 +2307,18 @@ export class DatabaseService {
       return { success: false, cancelled: true };
     }
 
-    const nextOrderId = razorpayOrderId ?? current.razorpay_order_id ?? null;
-    const primary = await supabaseAdmin
+    // The Razorpay order id is kept on customer_payments (mirror below), not on the order row.
+    const { error: updateErr } = await supabaseAdmin
       .from('customer_orders')
       .update({
         payment_status: status as any,
-        razorpay_order_id: nextOrderId,
         razorpay_payment_id: paymentId ?? null,
         updated_at: new Date().toISOString()
       })
       .eq('id', orderId);
-
-    if (primary.error && this.isMissingColumnError(primary.error, 'razorpay_order_id')) {
-      const fallback = await supabaseAdmin
-        .from('customer_orders')
-        .update({
-          payment_status: status as any,
-          razorpay_payment_id: paymentId ?? null,
-          updated_at: new Date().toISOString()
-        })
-        .eq('id', orderId);
-      if (fallback.error) {
-        console.error('[PAYMENT] DB update failed for customer_orders', {
-          orderId, status, paymentId, razorpayOrderId, error: fallback.error
-        });
-        throw fallback.error;
-      }
-    } else if (primary.error) {
-      console.error('[PAYMENT] DB update failed for customer_orders', { orderId, status, paymentId, razorpayOrderId, error: primary.error });
-      throw primary.error;
+    if (updateErr) {
+      console.error('[PAYMENT] DB update failed for customer_orders', { orderId, status, paymentId, razorpayOrderId, error: updateErr });
+      throw updateErr;
     }
 
     console.log('[PAYMENT] DB update success', { orderId, status, paymentId, razorpayOrderId });

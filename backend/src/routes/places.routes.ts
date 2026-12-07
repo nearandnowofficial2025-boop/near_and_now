@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import rateLimit from 'express-rate-limit';
 import * as placesController from '../controllers/places.controller.js';
+import { sharedRateLimitStore } from '../utils/rateLimitStore.js';
 
 const router = Router();
 
@@ -16,6 +17,10 @@ const router = Router();
 // and it runs on every address-search keystroke, where a database round trip
 // per request would slow typing for everyone. Per-instance counting is enough.
 const placesLimiter = rateLimit({
+  // These routes are public (address search runs before sign-in) and each call spends Google Maps quota.
+  // The count is shared across Vercel instances; an in-memory count was per instance, so the cap barely
+  // held (B10, docs/bug-register-2026-12.md).
+  store: sharedRateLimitStore('places'),
   windowMs: 60 * 1000,
   max: 60,
   keyGenerator: (req) => req.ip || 'unknown',

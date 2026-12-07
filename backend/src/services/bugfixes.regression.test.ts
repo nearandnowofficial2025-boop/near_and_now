@@ -182,7 +182,12 @@ describe('Item 14: invoice eligibility', () => {
     [{ payment_method: 'razorpay', payment_status: 'refunded', status: 'order_cancelled' }, true],
     [{ payment_method: 'wallet', payment_status: 'partially_refunded', status: 'order_delivered' }, true],
     [{ payment_method: 'cod', payment_status: 'pending', status: 'order_delivered' }, true],
-    [{ payment_method: 'COD', payment_status: 'pending', status: 'preparing_order' }, true],
+    [{ payment_method: 'cod', payment_status: 'pending', status: 'order_picked_up' }, true],
+    // B6: not while the order is still with the stores (its contents can still change).
+    [{ payment_method: 'COD', payment_status: 'pending', status: 'preparing_order' }, false],
+    [{ payment_method: 'razorpay', payment_status: 'paid', status: 'ready_for_pickup' }, false],
+    [{ payment_method: 'razorpay', payment_status: 'paid', status: 'picking_up' }, false],
+    [{ payment_method: 'razorpay', payment_status: 'paid', status: 'in_transit' }, true],
     [{ payment_method: 'razorpay', payment_status: 'pending', status: 'pending_at_store' }, false],
     [{ payment_method: 'razorpay', payment_status: 'failed', status: 'order_cancelled' }, false],
     [{ payment_method: 'razorpay', payment_status: null, status: 'order_delivered' }, false],

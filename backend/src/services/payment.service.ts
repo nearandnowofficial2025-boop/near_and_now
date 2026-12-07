@@ -2,7 +2,6 @@ import crypto from 'crypto';
 import { supabaseAdmin } from '../config/database.js';
 import { databaseService } from './database.service.js';
 import { fetchJsonWithTimeout, UPSTREAM_TIMEOUTS_MS } from '../utils/fetchWithTimeout.js';
-import { runInBackground } from '../utils/background.js';
 import { razorpayEnv, razorpayEnvName, razorpayKeys } from '../config/razorpay.js';
 
 // Test or live keys, picked by RAZORPAY_MODE (config/razorpay.ts).
@@ -740,11 +739,7 @@ export class PaymentService {
         await this.persistGatewayResponse(internalOrderId, payment);
         await databaseService.updateOrderPaymentStatus(internalOrderId, 'paid', payment.id, payment.order_id);
         console.log('[WEBHOOK] Payment captured processed', { eventId, paymentId: payment.id, internalOrderId });
-
-        // Invoice generation (idempotent) after the response, kept alive on Vercel.
-        runInBackground(`[INVOICE] webhook generate for order ${internalOrderId}`, () =>
-          import('../services/invoice.service.js').then(({ invoiceService }) => invoiceService.generateForOrder(internalOrderId))
-        );
+        // No invoice here: the order has no store orders until stores accept it. It is written on delivery (B6).
       }
     } else if (eventType === 'payment.failed') {
       const payment = event.payload?.payment?.entity;
