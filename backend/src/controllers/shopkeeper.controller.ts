@@ -149,8 +149,17 @@ export class ShopkeeperController {
           .order('created_at', { ascending: true }),
       ]);
       if (storesErr) throw storesErr;
-      const store = (stores ?? []).find((s: any) => s.id === req.shopkeeperStoreId) ?? stores?.[0] ?? null;
-      res.json({ success: true, user, store, stores: stores ?? [] });
+      // Read apart from the main select so the profile still loads on a
+      // database that does not have the column yet.
+      const { data: flags } = await supabaseAdmin
+        .from('stores')
+        .select('id, can_edit_custom_prices')
+        .eq('owner_id', req.shopkeeperId!)
+        .is('deleted_at', null);
+      const canEdit = new Set((flags ?? []).filter((f: any) => f.can_edit_custom_prices === true).map((f: any) => f.id));
+      const withFlag = (stores ?? []).map((s: any) => ({ ...s, can_edit_custom_prices: canEdit.has(s.id) }));
+      const store = withFlag.find((s: any) => s.id === req.shopkeeperStoreId) ?? withFlag[0] ?? null;
+      res.json({ success: true, user, store, stores: withFlag });
     } catch (err) {
       return sendError(res, 'ShopkeeperController.getProfile', 'Could not load profile', err);
     }

@@ -1761,6 +1761,35 @@ export async function getStoreProducts(storeId: string): Promise<StoreProductRow
   return data.products;
 }
 
+/** Whether a shop may change the price of its own custom items, with its latest changes. */
+export interface CustomPriceEditing {
+  enabled: boolean;
+  custom_items: number;
+  open_items: number;
+  custom_master_product_ids: string[];
+  recent_changes: Array<{
+    id: string;
+    master_product_id: string;
+    name: string;
+    old_base_price: number;
+    old_discounted_price: number;
+    new_base_price: number;
+    new_discounted_price: number;
+    at: string;
+  }>;
+}
+
+export async function getCustomPriceEditing(storeId: string): Promise<CustomPriceEditing> {
+  return adminApiFetch<CustomPriceEditing>(`/api/admin/stores/${storeId}/custom-price-editing`);
+}
+
+export async function setCustomPriceEditing(storeId: string, enabled: boolean): Promise<void> {
+  await adminApiFetch(`/api/admin/stores/${storeId}/custom-price-editing`, {
+    method: 'POST',
+    body: JSON.stringify({ enabled }),
+  });
+}
+
 export async function addStoreProduct(storeId: string, masterProductId: string): Promise<StoreProductRow> {
   const data = await adminApiFetch<{ product: StoreProductRow }>(`/api/admin/stores/${storeId}/products`, {
     method: 'POST',

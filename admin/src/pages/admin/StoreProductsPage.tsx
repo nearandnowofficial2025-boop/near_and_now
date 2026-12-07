@@ -7,6 +7,9 @@ import {
   addStoreProduct,
   setStoreProductActive,
   removeStoreProduct,
+  getCustomPriceEditing,
+  setCustomPriceEditing,
+  CustomPriceEditing,
   StoreProductRow,
 } from '../../services/adminService';
 import { getCurrentAdmin } from '../../services/secureAdminAuth';
@@ -326,6 +329,11 @@ const StoreProductList = ({ storeId }: { storeId: string }) => {
   const [showAddPanel, setShowAddPanel] = useState(false);
   const [search, setSearch] = useState('');
   const [page, setPage] = useState(1);
+  // Whether this shop may change the price of its own custom items. Loaded
+  // apart from the product list: if it fails, the list still shows and the
+  // switch is left out.
+  const [priceEditing, setPriceEditing] = useState<CustomPriceEditing | null>(null);
+  const [savingPriceEditing, setSavingPriceEditing] = useState(false);
   // Monotonic request id: the component stays mounted when navigating between
   // two /stores/:id/products URLs, so a stale response must never win.
   const requestIdRef = useRef(0);
@@ -387,6 +395,53 @@ const StoreProductList = ({ storeId }: { storeId: string }) => {
   useEffect(() => {
     loadProducts();
   }, [loadProducts]);
+
+  const loadPriceEditing = useCallback(async () => {
+    try {
+      const data = await getCustomPriceEditing(storeId);
+      setPriceEditing(data);
+    } catch (err) {
+      console.error('Error loading the price setting:', err);
+      setPriceEditing(null);
+    }
+  }, [storeId]);
+
+  useEffect(() => {
+    setPriceEditing(null);
+    loadPriceEditing();
+  }, [loadPriceEditing]);
+
+  const handlePriceEditing = async (next: boolean) => {
+    if (!priceEditing) return;
+    if (next) {
+      const ok = await confirm({
+        title: 'Let this shop change its own prices?',
+        message: (
+          <>
+            <strong className="font-medium text-gray-900">{store?.name ?? 'This shop'}</strong> will be able to change the
+            MRP and selling price of the custom items it added itself, without review. Catalogue items, loose items and
+            items other shops also sell stay locked. Every change is recorded here.
+          </>
+        ),
+        confirmLabel: 'Allow',
+      });
+      if (!ok) return;
+    }
+    try {
+      setSavingPriceEditing(true);
+      await setCustomPriceEditing(storeId, next);
+      setPriceEditing((prev) => (prev ? { ...prev, enabled: next } : prev));
+      showToast(
+        next ? `${store?.name ?? 'The shop'} can now change its custom item prices` : `Price changes turned off for ${store?.name ?? 'the shop'}`,
+        'success'
+      );
+    } catch (err) {
+      console.error('Error saving the price setting:', err);
+      showToast(err instanceof Error ? err.message : 'Failed to change the price setting.', 'error', 6000);
+    } finally {
+      setSavingPriceEditing(false);
+    }
+  };
 
   // Reset view state when the route param changes to a different store. The
   // previous store's header/rows are cleared too, so its name is never shown
@@ -476,6 +531,7 @@ const StoreProductList = ({ storeId }: { storeId: string }) => {
   );
   const activeCount = useMemo(() => products.filter((p) => p.is_active).length, [products]);
   const existingMasterIds = useMemo(() => new Set(products.map((p) => p.master_product_id)), [products]);
+  const customMasterIds = useMemo(() => new Set(priceEditing?.custom_master_product_ids ?? []), [priceEditing]);
 
   if (storeMissing && !loading) {
     return (
@@ -544,6 +600,54 @@ const StoreProductList = ({ storeId }: { storeId: string }) => {
         >
           {error}
         </Alert>
+      )}
+
+      {priceEditing && store && (
+        <Card className="mb-4">
+          <CardBody>
+            <div className="flex flex-wrap items-start justify-between gap-4">
+              <div className="min-w-0 max-w-2xl">
+                <p className="font-medium text-gray-900">Shop can change prices of its own custom items</p>
+                <p className="mt-1 text-sm text-gray-600">
+                  Off by default. When on, the shop can change the MRP and selling price of items it added itself.
+                  Catalogue items, loose items and items other shops also sell stay locked.
+                </p>
+                <p className="mt-2 text-sm text-gray-600">
+                  {priceEditing.custom_items === 0
+                    ? 'This shop has no custom items yet.'
+                    : `${priceEditing.custom_items} custom ${priceEditing.custom_items === 1 ? 'item' : 'items'}, ${priceEditing.open_items} open to price changes.`}
+                </p>
+              </div>
+              <div className="flex items-center gap-3">
+                <Toggle
+                  checked={priceEditing.enabled}
+                  disabled={savingPriceEditing}
+                  onChange={handlePriceEditing}
+                  aria-label={`Allow ${store.name} to change prices of its custom items`}
+                />
+                <Badge tone={priceEditing.enabled ? 'success' : 'neutral'}>{priceEditing.enabled ? 'Allowed' : 'Not allowed'}</Badge>
+              </div>
+            </div>
+            {priceEditing.recent_changes.length > 0 && (
+              <div className="mt-4 border-t border-gray-200 pt-3">
+                <p className="text-sm font-medium text-gray-900">Latest price changes by the shop</p>
+                <ul className="mt-2 space-y-1 text-sm text-gray-600">
+                  {priceEditing.recent_changes.slice(0, 8).map((c) => (
+                    <li key={c.id} className="flex flex-wrap justify-between gap-x-4">
+                      <span className="min-w-0 truncate">{c.name}</span>
+                      <span className="tabular-nums">
+                        {formatPrice(c.old_discounted_price)} → {formatPrice(c.new_discounted_price)}
+                        {c.old_base_price !== c.new_base_price &&
+                          ` (MRP ${formatPrice(c.old_base_price)} → ${formatPrice(c.new_base_price)})`}
+                        <span className="ml-2 text-gray-400">{formatDate(c.at)}</span>
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </CardBody>
+        </Card>
       )}
 
       {showTable && (
@@ -624,7 +728,12 @@ const StoreProductList = ({ storeId }: { storeId: string }) => {
                             <div className="flex items-center gap-3">
                               <ProductThumb src={p.master_product?.image_url} />
                               <div className="min-w-0">
-                                <p className="truncate font-medium text-gray-900">{name}</p>
+                                <p className="truncate font-medium text-gray-900">
+                                  {name}
+                                  {customMasterIds.has(p.master_product_id) && (
+                                    <Badge className="ml-2 align-middle">Custom item</Badge>
+                                  )}
+                                </p>
                                 {renamed && (
                                   <p className="truncate text-xs text-gray-500">Catalog: {p.master_product?.name}</p>
                                 )}

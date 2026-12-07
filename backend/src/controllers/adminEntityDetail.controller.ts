@@ -1,4 +1,5 @@
 import { Request, Response } from 'express';
+import { customPriceSummary } from './customPrices.controller.js';
 import { supabaseAdmin } from '../config/database.js';
 import { sendError } from '../utils/httpError.js';
 import { DOC_TYPES as STORE_DOC_TYPES, ONBOARDING_REQUIRED_DOC_TYPES } from '../utils/verificationDocuments.js';
@@ -219,6 +220,8 @@ export async function getStoreDetail(req: Request, res: Response) {
       images: gallery,
       documents,
       products: { active: productsActive.count ?? 0, total: productsAll.count ?? 0 },
+      // Whether this shop may change the price of its own custom items, and what it changed lately.
+      price_editing: await customPriceSummary(String(id)).catch(() => null),
       payouts: { pending: sum(payouts.data, 'net_amount', 'pending'), paid: sum(payouts.data, 'net_amount', 'paid') },
       stats: { ...summarise(rows, Date.now()), capped: orders.capped },
       recent: await recentOrders(orders.rows.map((o: any) => ({ customer_order_id: o.customer_order_id, status: o.status, amount: Number(o.subtotal_amount) || 0, created_at: o.created_at }))),

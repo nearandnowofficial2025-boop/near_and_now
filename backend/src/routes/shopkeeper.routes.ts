@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { ShopkeeperController, requireShopkeeper, requireShopkeeperAuth } from '../controllers/shopkeeper.controller.js';
 import { submitProductSubmission, listMyProductSubmissions } from '../controllers/productSubmissions.controller.js';
 import { getShopLoosePrices, saveShopLoosePrice, submitShopLoosePrices } from '../controllers/loosePrices.controller.js';
+import { getShopCustomProducts, setShopCustomProductPrice } from '../controllers/customPrices.controller.js';
 
 const router = Router();
 const ctrl = new ShopkeeperController();
@@ -28,5 +29,10 @@ router.get('/product-submissions',  requireShopkeeper, listMyProductSubmissions)
 router.get('/loose-prices',                            requireShopkeeper, getShopLoosePrices);
 router.post('/loose-prices/items/:masterProductId',    requireShopkeeper, saveShopLoosePrice);
 router.post('/loose-prices/submit',                    requireShopkeeper, submitShopLoosePrices);
+
+// Own custom items and their prices (2026-12-02). Changing a price needs the
+// admin-set switch on the store; the list says whether it is on.
+router.get('/custom-products',                         requireShopkeeper, getShopCustomProducts);
+router.post('/custom-products/:masterProductId/price', requireShopkeeper, setShopCustomProductPrice);
 
 export default router;
