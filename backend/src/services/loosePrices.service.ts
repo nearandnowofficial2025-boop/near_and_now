@@ -14,6 +14,8 @@
 import { supabaseAdmin } from '../config/database.js';
 import { AppError } from '../utils/httpError.js';
 import { notificationService } from './notification.service.js';
+import { fetchAllRows } from '../utils/fetchAllRows.js';
+import { clusterMigrationMissing, regionPincodesOn, regionResolverOn, syncStoreRegions } from './storeRegions.service.js';
 
 // ── India time ───────────────────────────────────────────────────────────────
 
@@ -308,33 +310,24 @@ async function storesSellingLoose(storeIds?: string[]): Promise<string[]> {
   return [...new Set(((data ?? []) as Array<{ store_id: string }>).map((r) => r.store_id))];
 }
 
-/** Stores whose pincode is in `regionId` on `date`. */
+/** Approved stores in `regionId` on `date`: inside its boundary, else by pincode. */
 export async function storesInRegion(regionId: string, date: string): Promise<string[]> {
-  const pins = await regionPincodesOn(date);
-  const mine = [...pins.entries()].filter(([, r]) => r === regionId).map(([p]) => p);
-  if (!mine.length) return [];
-  const { data, error } = await supabaseAdmin
-    .from('stores')
-    .select('id')
-    .in('pincode', mine)
-    .eq('is_approved', true)
-    .is('deleted_at', null);
-  if (error) throw error;
-  return ((data ?? []) as Array<{ id: string }>).map((s) => s.id);
+  const [resolver, stores] = await Promise.all([
+    regionResolverOn(date),
+    fetchAllRows<{ id: string; pincode: string | null }>((from, to) =>
+      supabaseAdmin
+        .from('stores')
+        .select('id, pincode')
+        .eq('is_approved', true)
+        .is('deleted_at', null)
+        .order('id', { ascending: true })
+        .range(from, to)
+    ),
+  ]);
+  return stores.filter((s) => resolver.regionOf(s.id, s.pincode) === regionId).map((s) => s.id);
 }
 
-/** pincode → region id (or null) on `date`, from the dated mapping. */
-export async function regionPincodesOn(date: string): Promise<Map<string, string | null>> {
-  const { data, error } = await supabaseAdmin
-    .from('price_region_pincodes')
-    .select('pincode, valid_from, region_id')
-    .lte('valid_from', date)
-    .order('valid_from', { ascending: true });
-  if (error) throw error;
-  const out = new Map<string, string | null>();
-  for (const r of (data ?? []) as Array<{ pincode: string; region_id: string | null }>) out.set(r.pincode, r.region_id);
-  return out;
-}
+export { regionPincodesOn };
 
 // ── Once-a-day jobs ──────────────────────────────────────────────────────────
 
@@ -462,6 +455,16 @@ export async function runLooseDailyJobs(now: Date = new Date()): Promise<Record<
   // Today's prices are normally worked out last night; if that run was missed
   // (no traffic, an outage), do it now so carry-over still applies today.
   if (await runOnce('compute', today, () => computeRegionPrices(today))) ran.compute_today = true;
+  // Shops that opened or moved since the boundaries were last saved join the
+  // region they are inside from tomorrow, before tomorrow's prices are worked out.
+  if (minutes >= cutoff) {
+    try {
+      if (await runOnce('cluster_sync', tomorrow, () => syncStoreRegions(tomorrow, null).then((r) => ({ written: r.written, moved: r.moves.length })))) ran.cluster_sync = true;
+    } catch (err) {
+      // Never holds up the prices; before the Cluster migration is run there is nothing to sync.
+      if (!clusterMigrationMissing(err as { code?: string; message?: string })) console.error('[loose] cluster sync failed:', err);
+    }
+  }
   if (minutes >= cutoff && (await runOnce('compute', tomorrow, () => cutoffJob(tomorrow, cutoff)))) ran.compute_tomorrow = true;
   if (minutes >= notify && (await runOnce('notify', tomorrow, () => notifyShopsJob(tomorrow)))) ran.notify_shops = true;
   return ran;
@@ -490,9 +493,9 @@ export async function getAdminOverview(date: string): Promise<AdminOverview> {
   const settings = await getLooseSettings();
   const from = addDays(date, -(settings.stale_days - 1));
 
-  const [regionsRes, pins, itemsRes, pricesRes, entriesRes, flagsRes, storesRes, sheetsRes] = await Promise.all([
-    supabaseAdmin.from('price_regions').select('id, name').order('name'),
-    regionPincodesOn(date),
+  const [regionsRes, resolver, itemsRes, pricesRes, entriesRes, flagsRes, storesRes, sheetsRes] = await Promise.all([
+    supabaseAdmin.from('price_regions').select('*').order('name'),
+    regionResolverOn(date),
     supabaseAdmin.from('master_products').select('id, name, unit, discounted_price, base_price, piece_weight_g').eq('is_loose', true).eq('is_active', true).order('name'),
     supabaseAdmin.from('loose_region_prices').select('region_id, master_product_id, computed_price, admin_price, shop_count').eq('price_date', date),
     supabaseAdmin.from('loose_price_entries').select('id, store_id, master_product_id, price_date, price_per_kg, source, created_at')
@@ -517,11 +520,13 @@ export async function getAdminOverview(date: string): Promise<AdminOverview> {
   }
   const sheets = new Map(((sheetsRes.data ?? []) as any[]).map((s) => [s.store_id, s]));
   const regionsById = new Map<string, string[]>();
-  for (const [pin, region] of pins) if (region) regionsById.set(region, [...(regionsById.get(region) ?? []), pin]);
+  for (const [pin, region] of resolver.byPincode) if (region) regionsById.set(region, [...(regionsById.get(region) ?? []), pin]);
 
   return {
     date, today, tomorrow, settings,
-    regions: ((regionsRes.data ?? []) as any[]).map((r) => ({ id: r.id, name: r.name, pincodes: (regionsById.get(r.id) ?? []).sort() })),
+    // Archived regions (Cluster page) take no shops and are not priced.
+    regions: ((regionsRes.data ?? []) as any[]).filter((r) => !r.archived_at)
+      .map((r) => ({ id: r.id, name: r.name, pincodes: (regionsById.get(r.id) ?? []).sort() })),
     items,
     prices: ((pricesRes.data ?? []) as any[]).map((p) => {
       const raw = p.admin_price != null ? Number(p.admin_price) : p.computed_price != null ? Number(p.computed_price) : null;
@@ -545,7 +550,7 @@ export async function getAdminOverview(date: string): Promise<AdminOverview> {
     })),
     stores: ((storesRes.data ?? []) as any[]).map((s) => ({
       id: s.id, name: s.name, pincode: s.pincode ?? null,
-      region_id: s.pincode ? pins.get(s.pincode) ?? null : null,
+      region_id: resolver.regionOf(s.id, s.pincode ?? null),
       loose_price_counts: s.loose_price_counts !== false,
       submitted_at: sheets.get(s.id)?.submitted_at ?? null,
       submitted_by: sheets.get(s.id)?.submitted_by ?? null,
@@ -641,9 +646,8 @@ async function storesSellingItem(storeIds: string[], masterId: string): Promise<
 async function storeRegionOn(storeId: string, date: string): Promise<string | null> {
   const { data, error } = await supabaseAdmin.from('stores').select('pincode').eq('id', storeId).maybeSingle();
   if (error) throw error;
-  const pin = (data as any)?.pincode as string | null;
-  if (!pin) return null;
-  return (await regionPincodesOn(date)).get(pin) ?? null;
+  if (!data) return null;
+  return (await regionResolverOn(date)).regionOf(storeId, ((data as any).pincode as string | null) ?? null);
 }
 
 /**
@@ -737,7 +741,7 @@ export async function listRegions() {
   const { date: today } = istNow();
   const tomorrow = addDays(today, 1);
   const [regionsRes, todayPins, tomorrowPins] = await Promise.all([
-    supabaseAdmin.from('price_regions').select('id, name, created_at').order('name'),
+    supabaseAdmin.from('price_regions').select('*').order('name'),
     regionPincodesOn(today),
     regionPincodesOn(tomorrow),
   ]);
@@ -751,7 +755,7 @@ export async function listRegions() {
   const n = group(tomorrowPins);
   return {
     today, tomorrow,
-    regions: ((regionsRes.data ?? []) as any[]).map((r) => ({
+    regions: ((regionsRes.data ?? []) as any[]).filter((r) => !r.archived_at).map((r) => ({
       id: r.id, name: r.name,
       pincodes: (t.get(r.id) ?? []).sort(),
       pincodes_from_tomorrow: (n.get(r.id) ?? []).sort(),

@@ -102,7 +102,8 @@ describe('runLooseDailyJobs', () => {
     const state: State = { claimed: new Set(['compute:2026-11-18']) }; // today's prices were worked out last night
     const fake = setup(state, [{ price_regions: { name: 'Garia' } }, { price_regions: { name: 'Garia' } }, { price_regions: { name: 'Boral' } }]);
     const ran = await loose.runLooseDailyJobs(ist('2026-11-18', '20:00'));
-    expect(ran).toEqual({ compute_tomorrow: true });
+    // Shops are first put in the region they are inside (Cluster boundaries), then tomorrow is worked out.
+    expect(ran).toEqual({ cluster_sync: true, compute_tomorrow: true });
 
     // Sheets: rows ensured, then only unsubmitted ones flipped to auto, stamped at the cut-off.
     const auto = fake.on('loose_price_sheets', 'update')[0];
@@ -244,7 +245,7 @@ describe('admin price changes', () => {
       if (c.table === 'loose_region_prices' && c.op === 'select') return ok({ admin_price: opts.effective ?? 38, computed_price: 41, master_products: { base_price: opts.mrp ?? 50 } });
       if (c.table === 'price_region_pincodes') return ok([{ pincode: '700084', valid_from: '2026-01-01', region_id: 'r1' }]);
       if (c.table === 'stores' && c.columns === 'pincode') return ok({ pincode: '700084' });
-      if (c.table === 'stores') return ok([{ id: 's1' }, { id: 's2' }]);
+      if (c.table === 'stores') return ok([{ id: 's1', pincode: '700084' }, { id: 's2', pincode: '700084' }]);
       if (c.table === 'products') return ok([{ store_id: 's1' }]);
       return undefined;
     });

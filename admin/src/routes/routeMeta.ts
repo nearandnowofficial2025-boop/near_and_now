@@ -51,6 +51,8 @@ export const ROUTE_META: RouteMeta[] = [
   { pattern: '/delivery/profile-change-requests', title: 'Rider change requests', parent: '/delivery' },
   { pattern: '/stores', title: 'Stores' },
   { pattern: '/stores/profile-change-requests', title: 'Store change requests', parent: '/stores' },
+  { pattern: '/stores/:storeId', title: 'Store details', parent: '/stores' },
+  { pattern: '/cluster', title: 'Cluster' },
 
   // System
   { pattern: '/activity-log', title: 'Activity log' },
