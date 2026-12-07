@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
-  Archive, ArrowLeft, Download, Eye, EyeOff, Hand, MapPin, MousePointerClick, PenLine, Plus, RefreshCw,
+  Archive, ArrowLeft, Download, Eye, EyeOff, Hand, MapPin, Maximize2, Minimize2, MousePointerClick, PenLine, Plus, RefreshCw,
   RotateCcw, Settings2, Store as StoreIcon, Undo2, X, Zap,
 } from 'lucide-react';
 import { getCurrentAdmin } from '../../services/secureAdminAuth';
@@ -113,6 +113,7 @@ const ClusterPage = () => {
 
   // Map options
   const [optionsOpen, setOptionsOpen] = useState(false);
+  const [fullscreen, setFullscreen] = useState(false);
   const [mapType, setMapType] = useState<'roadmap' | 'hybrid'>('roadmap');
   const [storeFilter, setStoreFilter] = useState<StoreFilter>('approved');
   const [colorBy, setColorBy] = useState<ColorBy>('tomorrow');
@@ -430,6 +431,41 @@ const ClusterPage = () => {
     if (!boundary) return showToast('There is no official outline for this region\'s pincodes', 'error');
     setSession((cur) => cur && { ...cur, boundary, source: 'pincode', history: cur.boundary ? [...cur.history, cur.boundary] : cur.history, version: cur.version + 1, phase: 'shape' });
   };
+
+  // Full screen: the map and its side panel cover the window, and the browser
+  // goes full screen too where it allows it. Leaving the browser's full screen
+  // (Esc) leaves ours.
+  const toggleFullscreen = useCallback(() => {
+    setFullscreen((on) => {
+      const next = !on;
+      try {
+        if (next) void document.documentElement.requestFullscreen?.()?.catch(() => undefined);
+        else if (document.fullscreenElement) void document.exitFullscreen?.()?.catch(() => undefined);
+      } catch { /* the page still fills the window */ }
+      return next;
+    });
+  }, []);
+  useEffect(() => {
+    if (!fullscreen) return;
+    let entered = !!document.fullscreenElement;
+    const onChange = () => {
+      if (document.fullscreenElement) entered = true;
+      else if (entered) setFullscreen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      // Only when the browser itself is not full screen (it takes Esc there),
+      // and never while Esc means something to the drawing tool or a dialog.
+      if (e.key !== 'Escape' || document.fullscreenElement || session || document.querySelector('[role="dialog"]')) return;
+      setFullscreen(false);
+    };
+    document.addEventListener('fullscreenchange', onChange);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('fullscreenchange', onChange);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [fullscreen, session]);
+  useEffect(() => () => { if (document.fullscreenElement) void document.exitFullscreen?.()?.catch(() => undefined); }, []);
 
   // Escape leaves the drawing tool; Ctrl/Cmd+Z undoes a reshape.
   useEffect(() => {
@@ -1162,6 +1198,7 @@ const ClusterPage = () => {
           <>
             <Button variant="secondary" leftIcon={<RefreshCw />} loading={loading} onClick={() => void load()}>Refresh</Button>
             <Button variant="secondary" leftIcon={<Download />} disabled={!liveRegions.length} onClick={downloadGeoJson}>Export</Button>
+            <Button variant="secondary" leftIcon={<Maximize2 />} onClick={toggleFullscreen}>Full screen</Button>
             {canEdit && !session && <Button leftIcon={<Plus />} onClick={() => startAdd()}>Add grouping region</Button>}
           </>
         )}
@@ -1200,8 +1237,12 @@ const ClusterPage = () => {
         <StatCard label="Changing region at midnight" value={changingAtMidnight.length} hint={data ? `From ${formatDate(data.tomorrow)}` : undefined} />
       </StatGrid>
 
-      <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_25rem]">
-        <div className="relative h-[70vh] min-h-[520px]">
+      <div
+        className={fullscreen
+          ? 'fixed inset-0 z-50 grid grid-rows-[minmax(0,3fr)_minmax(0,2fr)] gap-3 bg-gray-50 p-3 lg:grid-cols-[minmax(0,1fr)_25rem] lg:grid-rows-1'
+          : 'grid gap-4 lg:grid-cols-[minmax(0,1fr)_25rem]'}
+      >
+        <div className={fullscreen ? 'relative min-h-0' : 'relative h-[70vh] min-h-[520px]'}>
           <ClusterMap
             ref={mapRef}
             regions={mapRegions}
@@ -1229,6 +1270,10 @@ const ClusterPage = () => {
             <div className="flex gap-2">
               <Button size="sm" variant="secondary" leftIcon={<Settings2 />} aria-expanded={optionsOpen} onClick={() => setOptionsOpen((o) => !o)}>Map options</Button>
               <Button size="sm" variant="secondary" onClick={fitAll}>Show everything</Button>
+              <Button size="sm" variant="secondary" leftIcon={fullscreen ? <Minimize2 /> : <Maximize2 />} aria-pressed={fullscreen} onClick={toggleFullscreen}>
+                {fullscreen ? 'Exit full screen' : 'Full screen'}
+              </Button>
+              {fullscreen && canEdit && !session && <Button size="sm" leftIcon={<Plus />} onClick={() => startAdd()}>Add grouping region</Button>}
             </div>
             {optionsOpen && (
               <div className="w-72 space-y-3 rounded-lg border border-gray-200 bg-white p-3 shadow-popover">
@@ -1264,7 +1309,7 @@ const ClusterPage = () => {
           )}
         </div>
 
-        <Card className="flex h-[70vh] min-h-[520px] flex-col overflow-hidden">
+        <Card className={fullscreen ? 'flex min-h-0 flex-col overflow-hidden' : 'flex h-[70vh] min-h-[520px] flex-col overflow-hidden'}>
           {session
             ? sessionPanel(session)
             : selectedRegion

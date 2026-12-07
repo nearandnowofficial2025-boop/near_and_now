@@ -519,3 +519,21 @@ describe('read-only states', () => {
     expect(mocked.syncClusters).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('full screen', () => {
+  it('the map and its panel cover the window, with adding still at hand, and Esc or the button leaves it', async () => {
+    await renderPage();
+    const fixed = () => document.querySelector('.fixed.inset-0');
+    expect(fixed()).toBeNull();
+    await click(button('Full screen'));
+    expect(fixed()).not.toBeNull();
+    expect(fixed()?.textContent).toContain('Regions');
+    expect(fixed()?.textContent).toContain('Add grouping region');
+    await click(button('Exit full screen'));
+    expect(fixed()).toBeNull();
+
+    await click(button('Full screen'));
+    await act(async () => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); });
+    expect(fixed()).toBeNull();
+  });
+});
