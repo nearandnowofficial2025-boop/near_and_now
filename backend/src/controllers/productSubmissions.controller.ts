@@ -4,6 +4,7 @@ import { notificationService } from '../services/notification.service.js';
 import { isInlineImage, storeInlineProductImage } from '../services/productImageStorage.js';
 import { sendError } from '../utils/httpError.js';
 import { runInBackground } from '../utils/background.js';
+import { LOOSE_STEP } from '../utils/quantity.js';
 
 type SubmitBody = {
   name?: string;
@@ -62,7 +63,13 @@ function validateSubmissionFields(body: SubmitBody): { ok: true; fields: Validat
   if (!Number.isFinite(discountedPrice) || discountedPrice <= 0) return { ok: false, error: 'Enter a valid selling price' };
   if (discountedPrice > basePrice) return { ok: false, error: 'Selling price cannot be higher than base price' };
 
-  const minQuantity = Number.isFinite(Number(body.min_quantity)) ? Number(body.min_quantity) : 1;
+  // A loose item is sold by weight from one 50 g step (the customer app's
+  // picker starts there and never reads min_quantity). The shopkeeper app
+  // sends 1 when the field is left blank, which made checkout refuse every
+  // amount under 1 kg (B4, docs/bug-register-2026-12.md).
+  const minQuantity = body.is_loose
+    ? LOOSE_STEP
+    : Number.isFinite(Number(body.min_quantity)) ? Number(body.min_quantity) : 1;
   const maxQuantity = Number.isFinite(Number(body.max_quantity)) ? Number(body.max_quantity) : 100;
   if (minQuantity <= 0) return { ok: false, error: 'Min quantity must be positive' };
   if (maxQuantity < minQuantity) return { ok: false, error: 'Max quantity must be ≥ min quantity' };
