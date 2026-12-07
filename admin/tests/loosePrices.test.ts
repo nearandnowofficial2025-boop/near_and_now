@@ -2,6 +2,8 @@ import { describe, it, expect } from 'vitest';
 import {
   clockLabel,
   effectivePrice,
+  looseItemGaps,
+  nameList,
   parseAdminPrice,
   regionItemRows,
   sheetStatusLabel,
@@ -63,6 +65,49 @@ describe('regionItemRows', () => {
     expect(rows.map((r) => r.item.name)).toEqual(['Onion']);
     expect(rows[0].shops).toEqual([]);
     expect(rows[0].row).toBeUndefined();
+  });
+});
+
+describe('a loose item nobody has priced yet', () => {
+  const okra = { id: 'm4', name: 'Okra', unit: 'kg', catalogue_price: 60, mrp: 80, piece_weight_g: null };
+  const yam = { id: 'm5', name: 'Yam', unit: 'kg', catalogue_price: 70, mrp: 90, piece_weight_g: null };
+  const withListings: LooseOverview = {
+    ...ov,
+    items: [...ov.items, okra, yam],
+    listings: [
+      { region_id: 'garia', master_product_id: 'm1', shops: 3 },
+      { region_id: 'garia', master_product_id: 'm3', shops: 1 },
+      { region_id: 'garia', master_product_id: 'm4', shops: 2 }, // new: sold, not priced
+      { region_id: 'boral', master_product_id: 'm2', shops: 1 },
+      { region_id: null, master_product_id: 'm5', shops: 1 }, // only a shop in no region
+    ],
+  };
+  it('is on the list of a region as soon as a shop there sells it, at the catalogue price', () => {
+    const rows = regionItemRows(withListings, 'garia');
+    expect(rows.map((r) => r.item.name)).toEqual(['Potato', 'Okra', 'Shimla Apple']);
+    const row = rows.find((r) => r.item.id === 'm4')!;
+    expect(row).toMatchObject({ selling: 2, shops: [], row: undefined });
+    expect(effectivePrice(row.item, row.row)).toEqual({ price: 60, source: 'catalogue' });
+    // Not sold in Boral: only a search finds it there.
+    expect(regionItemRows(withListings, 'boral').some((r) => r.item.id === 'm4')).toBe(false);
+    expect(regionItemRows(withListings, 'boral', 'okr')[0]).toMatchObject({ selling: 0 });
+  });
+  it('names the items no shop sells and the ones sold only outside every region', () => {
+    const noShop = { id: 'm6', name: 'Zucchini', unit: 'kg', catalogue_price: 90, mrp: null, piece_weight_g: null };
+    const gaps = looseItemGaps({ ...withListings, items: [...withListings.items, noShop] });
+    expect(gaps.unsold.map((i) => i.name)).toEqual(['Zucchini']);
+    expect(gaps.outsideRegions.map((i) => i.name)).toEqual(['Yam']);
+    // An older backend sends no listings: nothing is claimed.
+    expect(looseItemGaps(ov)).toEqual({ unsold: [], outsideRegions: [] });
+  });
+  it('a kept price shows as the admin price', () => {
+    const row = { region_id: 'garia', master_product_id: 'm4', price: 55, computed_price: null, admin_price: 55, shop_count: 0, kept: true, kept_price: 55, kept_from: '2026-12-07' };
+    expect(effectivePrice(okra, row)).toEqual({ price: 55, source: 'admin' });
+  });
+  it('lists names the way a sentence reads', () => {
+    expect(nameList([{ name: 'Yam' }])).toBe('Yam');
+    expect(nameList([{ name: 'Yam' }, { name: 'Okra' }])).toBe('Yam and Okra');
+    expect(nameList([{ name: 'A' }, { name: 'B' }, { name: 'C' }, { name: 'D' }, { name: 'E' }])).toBe('A, B, C and 2 more');
   });
 });
 

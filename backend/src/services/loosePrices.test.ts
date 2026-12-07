@@ -275,6 +275,64 @@ describe('admin price changes', () => {
     expect((fake.on('loose_region_prices', 'upsert')[0].payload as { admin_price: unknown }).admin_price).toBeNull();
   });
 
+  it('a kept price is written from that day, replaces any later decision and any one-day price on or after it', async () => {
+    const fake = setup();
+    const r = await loose.adminSetRegionPrice({ regionId: 'r1', masterProductId: 'm1', date: TODAY, price: 36, adminId: 'a1', keep: true });
+    expect(r.kept).toBe(true);
+    expect(fake.on('loose_region_price_holds', 'upsert')[0].payload).toMatchObject({ region_id: 'r1', master_product_id: 'm1', valid_from: TODAY, price: 36, set_by: 'a1' });
+    const later = fake.on('loose_region_price_holds', 'delete')[0];
+    expect(hasFilter(later, 'gt', 'valid_from', TODAY)).toBe(true);
+    // No one-day price is written; the ones on or after that day are emptied.
+    expect(fake.on('loose_region_prices', 'upsert')).toHaveLength(0);
+    const emptied = fake.on('loose_region_prices', 'update')[0];
+    expect((emptied.payload as { admin_price: unknown }).admin_price).toBeNull();
+    expect(hasFilter(emptied, 'gte', 'price_date', TODAY)).toBe(true);
+  });
+
+  it('clearing ends a kept price from that day, so the shops decide again', async () => {
+    const fake = installFakeSupabase(supabaseAdmin, (c) => {
+      if (c.table === 'loose_price_settings') return ok(SETTINGS);
+      if (c.table === 'master_products') return ok({ name: 'Potato', base_price: 50, discounted_price: 40, is_loose: true });
+      if (c.table === 'loose_region_price_holds' && c.op === 'select') return ok([{ region_id: 'r1', master_product_id: 'm1', valid_from: '2026-12-01', price: 36 }]);
+      if (c.table === 'loose_region_prices' && c.op === 'select') return ok({ admin_price: null, computed_price: 41 });
+      return undefined;
+    });
+    await loose.adminSetRegionPrice({ regionId: 'r1', masterProductId: 'm1', date: TOMORROW, price: null, adminId: 'a1' });
+    expect((fake.on('loose_region_prices', 'upsert')[0].payload as { admin_price: unknown }).admin_price).toBeNull();
+    expect(fake.on('loose_region_price_holds', 'upsert')[0].payload).toMatchObject({ valid_from: TOMORROW, price: null });
+  });
+
+  it('before the kept-price migration is run, a kept price is saved for the day only and says so', async () => {
+    const fake = installFakeSupabase(supabaseAdmin, (c) => {
+      if (c.table === 'loose_price_settings') return ok(SETTINGS);
+      if (c.table === 'master_products') return ok({ name: 'Potato', base_price: 50, discounted_price: 40, is_loose: true });
+      if (c.table === 'loose_region_price_holds') return { data: null, error: { code: 'PGRST205', message: "Could not find the table 'public.loose_region_price_holds'" } };
+      if (c.table === 'loose_region_prices' && c.op === 'select') return ok({ admin_price: 36, computed_price: 41 });
+      return undefined;
+    });
+    const r = await loose.adminSetRegionPrice({ regionId: 'r1', masterProductId: 'm1', date: TOMORROW, price: 36, adminId: 'a1', keep: true });
+    expect(r).toMatchObject({ price: 36, kept: false, notice: loose.KEPT_PRICE_NOTICE });
+    expect(fake.on('loose_region_prices', 'upsert')[0].payload).toMatchObject({ price_date: TOMORROW, admin_price: 36 });
+  });
+
+  it('the price in force: one-day price, else kept price, else the shops, never above the MRP', async () => {
+    const run = async (day: number | null, kept: number | null, mrp = 50) => {
+      installFakeSupabase(supabaseAdmin, (c) => {
+        if (c.table === 'loose_price_settings') return ok(SETTINGS);
+        if (c.table === 'master_products') return ok({ name: 'Potato', base_price: mrp, discounted_price: 40, is_loose: true });
+        if (c.table === 'loose_region_price_holds' && c.op === 'select') return ok(kept == null ? [] : [{ region_id: 'r1', master_product_id: 'm1', valid_from: '2026-12-01', price: kept }]);
+        if (c.table === 'loose_region_prices' && c.op === 'select') return ok({ admin_price: day, computed_price: 41 });
+        return undefined;
+      });
+      // A one-day price of `day` is what the fake then reports as saved.
+      return (await loose.adminSetRegionPrice({ regionId: 'r1', masterProductId: 'm1', date: TOMORROW, price: day ?? 1, adminId: 'a1' })).price;
+    };
+    expect(await run(38, 36)).toBe(38);
+    expect(await run(null, 36)).toBe(36);
+    expect(await run(null, null)).toBe(41);
+    expect(await run(null, 60, 50)).toBe(50);
+  });
+
   it('a shop-price correction is added (never edited) and the region price worked out again for that item and day', async () => {
     const fake = setup();
     await loose.adminCorrectShopPrice({ storeId: 's1', masterProductId: 'm1', date: TOMORROW, price: 40, adminId: 'a1' });
@@ -283,6 +341,89 @@ describe('admin price changes', () => {
     });
     expect(fake.on('loose_price_entries', 'update')).toHaveLength(0);
     expect(fake.on('rpc:loose_compute_region_prices')[0].payload).toEqual({ p_date: TOMORROW, p_region: 'r1', p_master: 'm1' });
+  });
+});
+
+// ---------------------------------------------------------------------------
+describe('admin overview', () => {
+  const DATE = loose.istNow().date;
+  function setup(opts: { kept?: unknown[] | 'missing'; prices?: unknown[] } = {}) {
+    return installFakeSupabase(supabaseAdmin, (c) => {
+      if (c.table === 'loose_price_settings') return ok(SETTINGS);
+      if (c.table === 'price_regions') return ok([{ id: 'r1', name: 'Garia' }, { id: 'r2', name: 'Boral' }, { id: 'r9', name: 'Old', archived_at: '2026-12-01' }]);
+      if (c.table === 'price_region_pincodes') return ok([{ pincode: '700084', valid_from: '2026-01-01', region_id: 'r1' }, { pincode: '700154', valid_from: '2026-01-01', region_id: 'r2' }]);
+      if (c.table === 'master_products') return ok([
+        { id: 'm1', name: 'Potato', unit: 'kg', discounted_price: 40, base_price: 50, piece_weight_g: null },
+        { id: 'm2', name: 'Ridge gourd', unit: 'kg', discounted_price: 60, base_price: 80, piece_weight_g: null },
+        { id: 'm3', name: 'Yam', unit: 'kg', discounted_price: 70, base_price: 90, piece_weight_g: null },
+      ]);
+      if (c.table === 'stores') return ok([
+        { id: 's1', name: 'A', pincode: '700084', loose_price_counts: true },
+        { id: 's2', name: 'B', pincode: '700084', loose_price_counts: true },
+        { id: 's3', name: 'C', pincode: '700999', loose_price_counts: true },
+      ]);
+      if (c.table === 'products') return ok([
+        { store_id: 's1', master_product_id: 'm1' }, { store_id: 's2', master_product_id: 'm1' },
+        { store_id: 's1', master_product_id: 'm2' },
+        { store_id: 's3', master_product_id: 'm2' },
+        { store_id: 'not-approved', master_product_id: 'm3' },
+      ]);
+      if (c.table === 'loose_region_prices') return ok(opts.prices ?? [{ region_id: 'r1', master_product_id: 'm1', computed_price: 44, admin_price: null, shop_count: 2 }]);
+      if (c.table === 'loose_region_price_holds') {
+        return opts.kept === 'missing' ? { data: null, error: { code: '42P01', message: 'relation "loose_region_price_holds" does not exist' } } : ok(opts.kept ?? []);
+      }
+      return ok([]);
+    });
+  }
+
+  it('says how many approved shops sell each loose item in each region, so a new item shows before anyone prices it', async () => {
+    setup();
+    const ov = await loose.getAdminOverview(DATE);
+    expect(ov.regions.map((r) => r.id)).toEqual(['r1', 'r2']);
+    const count = (region: string | null, item: string) => ov.listings.find((l) => l.region_id === region && l.master_product_id === item)?.shops ?? 0;
+    expect(count('r1', 'm1')).toBe(2);
+    expect(count('r1', 'm2')).toBe(1); // sold in Garia, priced by nobody
+    expect(count(null, 'm2')).toBe(1); // a shop in no region
+    expect(ov.listings.some((l) => l.master_product_id === 'm3')).toBe(false); // only an unapproved shop
+  });
+
+  it('reads every list to the end, a page at a time', async () => {
+    const fake = setup();
+    await loose.getAdminOverview(DATE);
+    for (const table of ['master_products', 'loose_region_prices', 'loose_price_entries', 'stores', 'products']) {
+      expect(fake.on(table, 'select').some((c) => c.filters.some(([f]) => f === 'range')), table).toBe(true);
+    }
+  });
+
+  it('shows a kept price as the admin price in force, also when the day has no row of its own', async () => {
+    setup({ kept: [
+      { region_id: 'r1', master_product_id: 'm1', valid_from: '2026-12-01', price: 36 },
+      { region_id: 'r2', master_product_id: 'm2', valid_from: '2026-12-02', price: 95 },
+      { region_id: 'r1', master_product_id: 'm3', valid_from: '2026-12-01', price: 30 },
+      { region_id: 'r1', master_product_id: 'm3', valid_from: '2026-12-03', price: null },
+    ] });
+    const ov = await loose.getAdminOverview(DATE);
+    expect(ov.kept_prices_available).toBe(true);
+    const row = (region: string, item: string) => ov.prices.find((p) => p.region_id === region && p.master_product_id === item);
+    expect(row('r1', 'm1')).toMatchObject({ price: 36, admin_price: 36, computed_price: 44, kept: true, kept_from: '2026-12-01' });
+    expect(row('r2', 'm2')).toMatchObject({ price: 80, admin_price: 95, kept: true }); // capped at the MRP
+    expect(row('r1', 'm3')).toBeUndefined(); // cleared since
+  });
+
+  it('a one-day price hides the kept price for that day only', async () => {
+    setup({
+      prices: [{ region_id: 'r1', master_product_id: 'm1', computed_price: 44, admin_price: 39, shop_count: 2 }],
+      kept: [{ region_id: 'r1', master_product_id: 'm1', valid_from: '2026-12-01', price: 36 }],
+    });
+    const ov = await loose.getAdminOverview(DATE);
+    expect(ov.prices[0]).toMatchObject({ price: 39, admin_price: 39, kept: false, kept_price: 36 });
+  });
+
+  it('works before the kept-price migration is run', async () => {
+    setup({ kept: 'missing' });
+    const ov = await loose.getAdminOverview(DATE);
+    expect(ov.kept_prices_available).toBe(false);
+    expect(ov.prices[0]).toMatchObject({ price: 44, admin_price: null, kept: false });
   });
 });
 

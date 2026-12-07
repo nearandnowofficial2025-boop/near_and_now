@@ -94,7 +94,7 @@ export async function adminUpdateLooseSettings(req: Request, res: Response) {
   }
 }
 
-/** PUT /api/admin/loose-prices/region-price {region_id, master_product_id, date, price|null} */
+/** PUT /api/admin/loose-prices/region-price {region_id, master_product_id, date, price|null, keep?} — keep: the price holds until cleared. */
 export async function adminSetRegionPrice(req: Request, res: Response) {
   try {
     const { region_id, master_product_id, date } = req.body ?? {};
@@ -103,6 +103,7 @@ export async function adminSetRegionPrice(req: Request, res: Response) {
     }
     const result = await loose.adminSetRegionPrice({
       regionId: region_id, masterProductId: master_product_id, date, price: priceFrom(req.body.price), adminId: req.adminId!,
+      keep: req.body.keep === true,
     });
     res.json({ success: true, ...result });
   } catch (err) {

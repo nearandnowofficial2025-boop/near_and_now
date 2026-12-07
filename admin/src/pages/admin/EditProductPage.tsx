@@ -838,7 +838,12 @@ const EditProductPage = () => {
         </Card>
 
         <Card>
-          <CardHeader title="Pricing and details" description="Prices are in rupees and apply to every store." />
+          <CardHeader
+            title="Pricing and details"
+            description={formData.is_loose
+              ? 'Loose item: this is the catalogue price per kg. Customers pay the daily loose price of their area where one is set (Loose prices page); this price applies where none is, and is the middle of the range shops may enter.'
+              : 'Prices are in rupees and apply to every store.'}
+          />
           <CardBody className="grid gap-5 md:grid-cols-2 lg:grid-cols-4">
             <FormField label="Price" htmlFor="price" required error={fieldErrors.price}>
               <Input

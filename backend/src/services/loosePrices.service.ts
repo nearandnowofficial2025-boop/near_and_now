@@ -10,6 +10,12 @@
  * notification) and holds the admin actions.
  *
  * "Region price" is a team word only: shops just see the item's price.
+ *
+ * What a region sells an item at on a day (loose_region_price in the database,
+ * the same order here): the admin's price for that day only, else the admin's
+ * kept price in force that day (kept until cleared, migration 20261207020000),
+ * else the price worked out from the shops, else the catalogue price. Never
+ * above the MRP.
  */
 import { supabaseAdmin } from '../config/database.js';
 import { AppError } from '../utils/httpError.js';
@@ -479,13 +485,86 @@ export type AdminOverview = {
   settings: LoosePriceSettings;
   regions: Array<{ id: string; name: string; pincodes: string[] }>;
   items: Array<{ id: string; name: string; unit: string | null; catalogue_price: number; mrp: number | null; piece_weight_g: number | null }>;
-  /** One row per region × item with a price on `date`. */
-  prices: Array<{ region_id: string; master_product_id: string; price: number | null; computed_price: number | null; admin_price: number | null; shop_count: number }>;
+  /**
+   * One row per region × item with a price on `date`. `admin_price` is the
+   * admin's price in force that day: the one-day price, else the kept one.
+   * `kept` = it is the kept price (it stays until cleared); `kept_price` is the
+   * kept price even on a day a one-day price hides it.
+   */
+  prices: Array<{
+    region_id: string; master_product_id: string; price: number | null; computed_price: number | null;
+    admin_price: number | null; shop_count: number; kept: boolean; kept_price: number | null; kept_from: string | null;
+  }>;
+  /** How many approved shops actively sell each loose item, per region (region_id null = shops in no region). */
+  listings: Array<{ region_id: string | null; master_product_id: string; shops: number }>;
+  /** false = migration 20261207020000 is not run yet: prices can only be set for one day. */
+  kept_prices_available: boolean;
   /** Each counted shop's effective price on `date` (latest within stale_days). */
   shop_prices: Array<{ store_id: string; master_product_id: string; price: number | null; price_date: string; source: string; saved_at: string }>;
   flags: Array<{ region_id: string; master_product_id: string; store_id: string; price: number; middle_price: number }>;
   stores: Array<{ id: string; name: string; pincode: string | null; region_id: string | null; loose_price_counts: boolean; submitted_at: string | null; submitted_by: string | null }>;
 };
+
+// ── Kept prices ──────────────────────────────────────────────────────────────
+
+/** "That table does not exist": migration 20261207020000 (kept prices) is not run yet. */
+export function keptPriceMigrationMissing(error: { code?: string; message?: string } | null | undefined): boolean {
+  if (!error) return false;
+  if (['42P01', 'PGRST205'].includes(String(error.code))) return true;
+  return /loose_region_price_holds/.test(error.message ?? '') && /does not exist|could not find/i.test(error.message ?? '');
+}
+
+export type KeptPrice = { price: number; from: string };
+const keptKey = (regionId: string, masterId: string) => `${regionId}:${masterId}`;
+
+/**
+ * The admin's kept prices in force on `date` ("region:item" → price and the day
+ * it has held from), optionally for one region and item. Before the migration
+ * is run there are none and `available` is false.
+ */
+export async function keptPricesOn(
+  date: string, only?: { regionId: string; masterProductId: string }
+): Promise<{ available: boolean; byKey: Map<string, KeptPrice> }> {
+  type Row = { region_id: string; master_product_id: string; valid_from: string; price: number | string | null };
+  let rows: Row[];
+  try {
+    rows = await fetchAllRows<Row>((from, to) => {
+      let q = supabaseAdmin
+        .from('loose_region_price_holds')
+        .select('region_id, master_product_id, valid_from, price')
+        .lte('valid_from', date);
+      if (only) q = q.eq('region_id', only.regionId).eq('master_product_id', only.masterProductId);
+      return q
+        .order('valid_from', { ascending: true })
+        .order('region_id', { ascending: true })
+        .order('master_product_id', { ascending: true })
+        .range(from, to);
+    });
+  } catch (err) {
+    if (keptPriceMigrationMissing(err as { code?: string; message?: string })) return { available: false, byKey: new Map() };
+    throw err;
+  }
+  // Oldest first, so the latest row for a region and item decides; a NULL price ends it.
+  const byKey = new Map<string, KeptPrice>();
+  for (const r of rows) {
+    const k = keptKey(r.region_id, r.master_product_id);
+    if (r.price == null) byKey.delete(k);
+    else byKey.set(k, { price: Number(r.price), from: r.valid_from });
+  }
+  return { available: true, byKey };
+}
+
+/** Starts (price) or ends (null) a kept price from `date`; any later row is dropped so this decision stands. */
+async function writeKeptPrice(regionId: string, masterProductId: string, date: string, price: number | null, adminId: string) {
+  const { error } = await supabaseAdmin.from('loose_region_price_holds').upsert(
+    { region_id: regionId, master_product_id: masterProductId, valid_from: date, price, set_by: adminId, set_at: new Date().toISOString() },
+    { onConflict: 'region_id,master_product_id,valid_from' }
+  );
+  if (error) throw error;
+  const { error: laterErr } = await supabaseAdmin.from('loose_region_price_holds').delete()
+    .eq('region_id', regionId).eq('master_product_id', masterProductId).gt('valid_from', date);
+  if (laterErr) throw laterErr;
+}
 
 export async function getAdminOverview(date: string): Promise<AdminOverview> {
   const { date: today } = istNow();
@@ -493,20 +572,31 @@ export async function getAdminOverview(date: string): Promise<AdminOverview> {
   const settings = await getLooseSettings();
   const from = addDays(date, -(settings.stale_days - 1));
 
-  const [regionsRes, resolver, itemsRes, pricesRes, entriesRes, flagsRes, storesRes, sheetsRes] = await Promise.all([
+  // Every list is read to the end: a page of 1,000 rows would silently drop
+  // prices and items once regions × items (or shops × items × days) pass it.
+  const [regionsRes, resolver, itemRows, priceRows, entryRows, flagsRes, storeRows, sheetsRes, listingRows, kept] = await Promise.all([
     supabaseAdmin.from('price_regions').select('*').order('name'),
     regionResolverOn(date),
-    supabaseAdmin.from('master_products').select('id, name, unit, discounted_price, base_price, piece_weight_g').eq('is_loose', true).eq('is_active', true).order('name'),
-    supabaseAdmin.from('loose_region_prices').select('region_id, master_product_id, computed_price, admin_price, shop_count').eq('price_date', date),
-    supabaseAdmin.from('loose_price_entries').select('id, store_id, master_product_id, price_date, price_per_kg, source, created_at')
-      .gte('price_date', from).lte('price_date', date).order('price_date', { ascending: false }).order('id', { ascending: false }),
+    fetchAllRows<any>((a, b) => supabaseAdmin.from('master_products').select('id, name, unit, discounted_price, base_price, piece_weight_g')
+      .eq('is_loose', true).eq('is_active', true).order('name').order('id').range(a, b)),
+    fetchAllRows<any>((a, b) => supabaseAdmin.from('loose_region_prices').select('region_id, master_product_id, computed_price, admin_price, shop_count')
+      .eq('price_date', date).order('region_id').order('master_product_id').range(a, b)),
+    fetchAllRows<any>((a, b) => supabaseAdmin.from('loose_price_entries').select('id, store_id, master_product_id, price_date, price_per_kg, source, created_at')
+      .gte('price_date', from).lte('price_date', date).order('price_date', { ascending: false }).order('id', { ascending: false }).range(a, b)),
     supabaseAdmin.from('loose_price_flags').select('region_id, master_product_id, store_id, price_per_kg, middle_price').eq('price_date', date),
-    supabaseAdmin.from('stores').select('id, name, pincode, loose_price_counts').eq('is_approved', true).is('deleted_at', null).order('name'),
+    fetchAllRows<any>((a, b) => supabaseAdmin.from('stores').select('id, name, pincode, loose_price_counts')
+      .eq('is_approved', true).is('deleted_at', null).order('name').order('id').range(a, b)),
     supabaseAdmin.from('loose_price_sheets').select('store_id, submitted_at, submitted_by').eq('price_date', date),
+    fetchAllRows<{ store_id: string; master_product_id: string }>((a, b) => supabaseAdmin.from('products')
+      .select('id, store_id, master_product_id, master_products!inner(is_loose, is_active)')
+      .eq('is_active', true).is('deleted_at', null)
+      .eq('master_products.is_loose', true).eq('master_products.is_active', true)
+      .order('id').range(a, b)),
+    keptPricesOn(date),
   ]);
-  for (const r of [regionsRes, itemsRes, pricesRes, entriesRes, flagsRes, storesRes, sheetsRes]) if (r.error) throw r.error;
+  for (const r of [regionsRes, flagsRes, sheetsRes]) if (r.error) throw r.error;
 
-  const items = ((itemsRes.data ?? []) as any[]).map((m) => ({
+  const items = itemRows.map((m) => ({
     id: m.id, name: m.name, unit: m.unit ?? null,
     catalogue_price: Number(m.discounted_price), mrp: m.base_price ? Number(m.base_price) : null,
     piece_weight_g: m.piece_weight_g ?? null,
@@ -514,7 +604,7 @@ export async function getAdminOverview(date: string): Promise<AdminOverview> {
   const mrpOf = new Map(items.map((i) => [i.id, i.mrp]));
 
   const latest = new Map<string, any>();
-  for (const e of (entriesRes.data ?? []) as any[]) {
+  for (const e of entryRows) {
     const k = `${e.store_id}:${e.master_product_id}`;
     if (!latest.has(k)) latest.set(k, e); // rows come newest first
   }
@@ -522,23 +612,60 @@ export async function getAdminOverview(date: string): Promise<AdminOverview> {
   const regionsById = new Map<string, string[]>();
   for (const [pin, region] of resolver.byPincode) if (region) regionsById.set(region, [...(regionsById.get(region) ?? []), pin]);
 
+  const stores = storeRows.map((s) => ({
+    id: s.id, name: s.name, pincode: s.pincode ?? null,
+    region_id: resolver.regionOf(s.id, s.pincode ?? null),
+    loose_price_counts: s.loose_price_counts !== false,
+    submitted_at: sheets.get(s.id)?.submitted_at ?? null,
+    submitted_by: sheets.get(s.id)?.submitted_by ?? null,
+  }));
+
+  // Shops selling each loose item, per region: an item shows on a region's list
+  // as soon as a shop there sells it, priced or not.
+  const regionOfStore = new Map(stores.map((s) => [s.id, s.region_id]));
+  const listingCount = new Map<string, { region_id: string | null; master_product_id: string; stores: Set<string> }>();
+  for (const l of listingRows) {
+    if (!regionOfStore.has(l.store_id)) continue; // not an approved shop
+    const region = regionOfStore.get(l.store_id) ?? null;
+    const k = `${region ?? ''}:${l.master_product_id}`;
+    const hit = listingCount.get(k) ?? { region_id: region, master_product_id: l.master_product_id, stores: new Set<string>() };
+    hit.stores.add(l.store_id);
+    listingCount.set(k, hit);
+  }
+
+  // A kept price with no row for the day still has to show: give it one.
+  const dayRows = new Map<string, any>(priceRows.map((p) => [keptKey(p.region_id, p.master_product_id), p]));
+  for (const k of kept.byKey.keys()) {
+    if (dayRows.has(k)) continue;
+    const [region_id, master_product_id] = k.split(':');
+    dayRows.set(k, { region_id, master_product_id, computed_price: null, admin_price: null, shop_count: 0 });
+  }
+
   return {
     date, today, tomorrow, settings,
     // Archived regions (Cluster page) take no shops and are not priced.
     regions: ((regionsRes.data ?? []) as any[]).filter((r) => !r.archived_at)
       .map((r) => ({ id: r.id, name: r.name, pincodes: (regionsById.get(r.id) ?? []).sort() })),
     items,
-    prices: ((pricesRes.data ?? []) as any[]).map((p) => {
-      const raw = p.admin_price != null ? Number(p.admin_price) : p.computed_price != null ? Number(p.computed_price) : null;
+    prices: [...dayRows.entries()].map(([k, p]) => {
+      const hold = kept.byKey.get(k) ?? null;
+      const dayPrice = p.admin_price != null ? Number(p.admin_price) : null;
+      const adminPrice = dayPrice ?? hold?.price ?? null;
+      const raw = adminPrice ?? (p.computed_price != null ? Number(p.computed_price) : null);
       const mrp = mrpOf.get(p.master_product_id);
       return {
         region_id: p.region_id, master_product_id: p.master_product_id,
         price: raw != null && mrp ? Math.min(raw, mrp) : raw,
         computed_price: p.computed_price != null ? Number(p.computed_price) : null,
-        admin_price: p.admin_price != null ? Number(p.admin_price) : null,
+        admin_price: adminPrice,
         shop_count: Number(p.shop_count) || 0,
+        kept: dayPrice == null && hold != null,
+        kept_price: hold?.price ?? null,
+        kept_from: hold?.from ?? null,
       };
     }),
+    listings: [...listingCount.values()].map((l) => ({ region_id: l.region_id, master_product_id: l.master_product_id, shops: l.stores.size })),
+    kept_prices_available: kept.available,
     shop_prices: [...latest.values()].map((e) => ({
       store_id: e.store_id, master_product_id: e.master_product_id,
       price: e.price_per_kg != null ? Number(e.price_per_kg) : null,
@@ -548,13 +675,7 @@ export async function getAdminOverview(date: string): Promise<AdminOverview> {
       region_id: f.region_id, master_product_id: f.master_product_id, store_id: f.store_id,
       price: Number(f.price_per_kg), middle_price: Number(f.middle_price),
     })),
-    stores: ((storesRes.data ?? []) as any[]).map((s) => ({
-      id: s.id, name: s.name, pincode: s.pincode ?? null,
-      region_id: resolver.regionOf(s.id, s.pincode ?? null),
-      loose_price_counts: s.loose_price_counts !== false,
-      submitted_at: sheets.get(s.id)?.submitted_at ?? null,
-      submitted_by: sheets.get(s.id)?.submitted_by ?? null,
-    })),
+    stores,
   };
 }
 
@@ -572,14 +693,21 @@ async function shopsAlreadyToldPrices(date: string, today: string): Promise<bool
   return istNow().minutes >= timeToMinutes(settings.notify_time);
 }
 
+/** Shown when a price was asked to be kept but the kept-price table is not there yet. */
+export const KEPT_PRICE_NOTICE =
+  'Saved for this day only. Keeping a price until you clear it needs database migration 20261207020000_loose_kept_prices.sql, which has not been run yet.';
+
 /**
- * Admin sets (or clears, with null) a region's price for today or tomorrow.
+ * Admin sets (or clears, with null) a region's price from today or tomorrow.
+ * `keep` = the price holds from that day until an admin clears it; without it
+ * the price is for that day only and the shops' price returns the day after.
+ * Clearing removes both for that day, so the shops' price decides again.
  * Admin isn't bound by the guardrails, only by the MRP. Shops in the region are
  * notified when they have already been told that day's prices; before 8:30 PM
  * a change to tomorrow's price simply goes out in the 8:30 PM list.
  */
 export async function adminSetRegionPrice(params: {
-  regionId: string; masterProductId: string; date: string; price: number | null; adminId: string;
+  regionId: string; masterProductId: string; date: string; price: number | null; adminId: string; keep?: boolean;
 }) {
   const { regionId, masterProductId, date, price, adminId } = params;
   const { today } = assertTodayOrTomorrow(date);
@@ -587,22 +715,52 @@ export async function adminSetRegionPrice(params: {
     .from('master_products').select('name, base_price, discounted_price, is_loose').eq('id', masterProductId).maybeSingle();
   if (itemErr) throw itemErr;
   if (!item?.is_loose) throw new AppError('Not a loose item', 400);
+  const mrp = Number(item.base_price) || 0;
   if (price != null) {
     if (!Number.isFinite(price) || price <= 0) throw new AppError('Enter a price above ₹0', 400);
-    const mrp = Number(item.base_price) || 0;
     if (mrp > 0 && price > mrp) throw new AppError(`Price can't be above the MRP (₹${mrp})`, 400);
   }
-  const { error } = await supabaseAdmin.from('loose_region_prices').upsert({
-    region_id: regionId,
-    master_product_id: masterProductId,
-    price_date: date,
-    admin_price: price == null ? null : Math.round(price * 100) / 100,
-    admin_set_by: adminId,
-    admin_set_at: new Date().toISOString(),
-  }, { onConflict: 'region_id,master_product_id,price_date' });
-  if (error) throw error;
+  const rounded = price == null ? null : Math.round(price * 100) / 100;
+  const regionMissing = (err: { code?: string } | null) => (err?.code === '23503' ? new AppError('Region not found', 404) : err);
 
-  const effective = await effectiveRegionPrice(regionId, masterProductId, date, Number(item.discounted_price));
+  let kept = false;
+  let notice: string | undefined;
+  if (rounded != null && params.keep === true) {
+    try {
+      await writeKeptPrice(regionId, masterProductId, date, rounded, adminId);
+      kept = true;
+    } catch (err) {
+      if (!keptPriceMigrationMissing(err as { code?: string; message?: string })) throw regionMissing(err as { code?: string });
+      notice = KEPT_PRICE_NOTICE;
+    }
+  }
+
+  if (kept) {
+    // The kept price is the answer from this day on: a one-day price left on
+    // this day or a later one would hide it.
+    const { error } = await supabaseAdmin.from('loose_region_prices')
+      .update({ admin_price: null, admin_set_by: adminId, admin_set_at: new Date().toISOString() })
+      .eq('region_id', regionId).eq('master_product_id', masterProductId).gte('price_date', date)
+      .not('admin_price', 'is', null);
+    if (error) throw error;
+  } else {
+    const { error } = await supabaseAdmin.from('loose_region_prices').upsert({
+      region_id: regionId,
+      master_product_id: masterProductId,
+      price_date: date,
+      admin_price: rounded,
+      admin_set_by: adminId,
+      admin_set_at: new Date().toISOString(),
+    }, { onConflict: 'region_id,master_product_id,price_date' });
+    if (error) throw regionMissing(error as { code?: string });
+    // Clearing also ends a kept price from this day, or it would simply take over.
+    if (rounded == null) {
+      const held = await keptPricesOn(date, { regionId, masterProductId });
+      if (held.byKey.size) await writeKeptPrice(regionId, masterProductId, date, null, adminId);
+    }
+  }
+
+  const effective = await effectiveRegionPrice(regionId, masterProductId, date, Number(item.discounted_price), mrp);
   if (await shopsAlreadyToldPrices(date, today)) {
     const storeIds = await storesSellingItem(await storesInRegion(regionId, date), masterProductId);
     if (storeIds.length) {
@@ -615,21 +773,25 @@ export async function adminSetRegionPrice(params: {
       );
     }
   }
-  return { price: effective };
+  return { price: effective, kept, ...(notice ? { notice } : {}) };
 }
 
 function formatRupees(n: number): string {
   return Number.isInteger(n) ? String(n) : n.toFixed(2);
 }
 
-async function effectiveRegionPrice(regionId: string, masterId: string, date: string, catalogue: number): Promise<number> {
-  const { data } = await supabaseAdmin
-    .from('loose_region_prices')
-    .select('computed_price, admin_price, master_products!inner(base_price)')
-    .eq('region_id', regionId).eq('master_product_id', masterId).eq('price_date', date)
-    .maybeSingle();
-  const raw = data ? (data as any).admin_price ?? (data as any).computed_price : null;
-  const mrp = Number((data as any)?.master_products?.base_price) || 0;
+/** What the region sells the item at on `date`: one-day admin price, else kept price, else the shops', else the catalogue price; never above the MRP. */
+async function effectiveRegionPrice(regionId: string, masterId: string, date: string, catalogue: number, mrp: number): Promise<number> {
+  const [{ data }, held] = await Promise.all([
+    supabaseAdmin
+      .from('loose_region_prices')
+      .select('computed_price, admin_price')
+      .eq('region_id', regionId).eq('master_product_id', masterId).eq('price_date', date)
+      .maybeSingle(),
+    keptPricesOn(date, { regionId, masterProductId: masterId }),
+  ]);
+  const row = data as { admin_price: number | string | null; computed_price: number | string | null } | null;
+  const raw = row?.admin_price ?? held.byKey.get(keptKey(regionId, masterId))?.price ?? row?.computed_price ?? null;
   const p = raw != null ? Number(raw) : catalogue;
   return mrp > 0 ? Math.min(p, mrp) : p;
 }
@@ -681,9 +843,9 @@ export async function adminCorrectShopPrice(params: {
 
   const regionId = await storeRegionOn(storeId, date);
   if (!regionId) return { region_id: null, price: null };
-  const before = await effectiveRegionPrice(regionId, masterProductId, date, Number(item.discounted_price));
+  const before = await effectiveRegionPrice(regionId, masterProductId, date, Number(item.discounted_price), mrp);
   await computeRegionPrices(date, regionId, masterProductId);
-  const after = await effectiveRegionPrice(regionId, masterProductId, date, Number(item.discounted_price));
+  const after = await effectiveRegionPrice(regionId, masterProductId, date, Number(item.discounted_price), mrp);
   if (after !== before && (await shopsAlreadyToldPrices(date, today))) {
     const storeIds = await storesSellingItem(await storesInRegion(regionId, date), masterProductId);
     if (storeIds.length) {

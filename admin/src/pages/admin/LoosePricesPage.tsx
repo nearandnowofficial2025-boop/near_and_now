@@ -39,6 +39,8 @@ import {
   clockLabel,
   clockMinutes,
   effectivePrice,
+  looseItemGaps,
+  nameList,
   parseAdminPrice,
   regionItemRows,
   sheetStatusLabel,
@@ -80,8 +82,9 @@ const istMinutesNow = () => {
  * Daily loose prices (2026-11-17). Shops set tomorrow's per-kg price for each
  * loose item until the cut-off; at the cut-off each region's price is the
  * highest of its shops' prices, ignoring any far above the middle price
- * (flagged here). Admin can set any region's price for today or tomorrow at
- * any time (it wins for that day), correct or remove a shop's price, reopen a
+ * (flagged here). Admin can set any region's price from today or tomorrow at
+ * any time: it wins over the shops' price and is kept until cleared, or for
+ * that day only. Admin can also correct or remove a shop's price, reopen a
  * shop's sheet, leave a shop out of the calculation, and manage regions.
  */
 const LoosePricesPage = () => {
@@ -100,6 +103,7 @@ const LoosePricesPage = () => {
   const [search, setSearch] = useState('');
   const [busy, setBusy] = useState<string | null>(null);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [keep, setKeep] = useState(true);
   const [correcting, setCorrecting] = useState<{ store: LooseStore; item: LooseItem; price: number | null } | null>(null);
   const reqId = useRef(0);
 
@@ -128,13 +132,19 @@ const LoosePricesPage = () => {
   const flaggedTotal = ov?.flags.length ?? 0;
   const pastCutoff = ov ? istMinutesNow() >= clockMinutes(ov.settings.cutoff_time) : false;
   const submittedCount = ov ? ov.stores.filter((s) => s.submitted_at).length : 0;
+  const canKeep = ov?.kept_prices_available !== false;
+  const gaps = useMemo(() => (ov ? looseItemGaps(ov) : { unsold: [], outsideRegions: [] }), [ov]);
 
   const setRegionPrice = async (item: LooseItem, price: number | null) => {
     if (!ov) return;
     setBusy(`price:${item.id}`);
     try {
-      await call('/api/admin/loose-prices/region-price', 'PUT', { region_id: regionId, master_product_id: item.id, date: ov.date, price });
-      showToast(price == null ? `${item.name}: admin price cleared` : `${item.name}: ₹${price}/kg in ${regionName(regionId)} for ${day}`, 'success');
+      const res = await call<{ kept?: boolean; notice?: string }>('/api/admin/loose-prices/region-price', 'PUT', {
+        region_id: regionId, master_product_id: item.id, date: ov.date, price, keep: price != null && keep && canKeep,
+      });
+      if (res.notice) showToast(res.notice, 'warning');
+      else if (price == null) showToast(`${item.name}: admin price cleared. The shops' price applies from ${day}.`, 'success');
+      else showToast(`${item.name}: ₹${price}/kg in ${regionName(regionId)} ${res.kept ? `from ${day} until you clear it` : `for ${day} only`}`, 'success');
       setDrafts((d) => ({ ...d, [item.id]: '' }));
       await load(day);
     } catch (err) {
@@ -216,10 +226,21 @@ const LoosePricesPage = () => {
             <StatCard label="Flagged (ignored as too high)" value={ov ? String(flaggedTotal) : '—'} />
           </StatGrid>
 
+          {gaps.unsold.length > 0 && (
+            <Alert tone="warning" title={`${gaps.unsold.length} loose item${gaps.unsold.length === 1 ? ' is' : 's are'} not sold by any shop`}>
+              {nameList(gaps.unsold)}. Customers only see an item a shop near them sells, so {gaps.unsold.length === 1 ? 'it shows' : 'these show'} nowhere until a shop adds {gaps.unsold.length === 1 ? 'it' : 'them'} to its stock. Search by name below to price {gaps.unsold.length === 1 ? 'it' : 'one'} ahead of time.
+            </Alert>
+          )}
+          {gaps.outsideRegions.length > 0 && (
+            <Alert tone="info" title={`${gaps.outsideRegions.length} loose item${gaps.outsideRegions.length === 1 ? ' is' : 's are'} sold only by shops outside every region`}>
+              {nameList(gaps.outsideRegions)}. {gaps.outsideRegions.length === 1 ? 'It sells' : 'These sell'} at the catalogue price. Put the shop in a region (Cluster, or its pincode under Regions) to give {gaps.outsideRegions.length === 1 ? 'it' : 'them'} a region price.
+            </Alert>
+          )}
+
           <Card>
             <CardHeader
               title={`Prices in ${regionName(regionId)} — ${day}`}
-              description="What customers pay: admin's price, else the highest shop price (ignoring any far above the middle price), else the catalogue price. Never above MRP."
+              description="What customers pay: admin's price (for the day, else the kept one), else the highest shop price (ignoring any far above the middle price), else the catalogue price. Never above MRP. Every loose item a shop in the region sells is listed."
               actions={
                 <div className="flex flex-wrap gap-2">
                   <Select value={regionId} onChange={(e) => setRegionId(e.target.value)} aria-label="Region" selectSize="sm">
@@ -229,6 +250,22 @@ const LoosePricesPage = () => {
                 </div>
               }
             />
+            {canEdit && (
+              <div className="border-b border-gray-200 px-5 py-3">
+                {canKeep ? (
+                  <Toggle
+                    checked={keep}
+                    onChange={setKeep}
+                    label="Keep a price I set until I clear it"
+                    description={keep
+                      ? `It holds from ${day} on. Shops keep saving their prices; theirs apply again once you clear it.`
+                      : `It applies ${day} only. The shops' price returns the day after.`}
+                  />
+                ) : (
+                  <Alert tone="warning">Prices set here apply for one day only until database migration 20261207020000_loose_kept_prices.sql is run.</Alert>
+                )}
+              </div>
+            )}
             <TableContainer>
               <Table>
                 <THead>
@@ -245,11 +282,12 @@ const LoosePricesPage = () => {
                     <TableSkeletonRows rows={5} cols={canEdit ? 5 : 4} />
                   ) : rows.length === 0 ? (
                     <TableEmptyRow colSpan={canEdit ? 5 : 4}>
-                      {search ? 'No loose item matches.' : `No shop in ${regionName(regionId)} has a price for ${day} yet. Search to set one.`}
+                      {search ? 'No loose item matches.' : `No shop in ${regionName(regionId)} sells a loose item yet. Search to set a price.`}
                     </TableEmptyRow>
                   ) : (
-                    rows.map(({ item, row, shops, flagged }) => {
+                    rows.map(({ item, row, shops, flagged, selling }) => {
                       const eff = effectivePrice(item, row);
+                      const kept = eff.source === 'admin' && row?.kept === true;
                       return (
                         <Tr key={item.id}>
                           <Td>
@@ -258,6 +296,11 @@ const LoosePricesPage = () => {
                               Catalogue {formatCurrency(item.catalogue_price)}/kg{item.mrp ? ` · MRP ${formatCurrency(item.mrp)}` : ''}
                               {item.piece_weight_g ? ` · ~${item.piece_weight_g} g a piece` : ''}
                             </div>
+                            {ov?.listings && (
+                              <div className={`text-xs ${selling ? 'text-gray-500' : 'text-amber-800'}`}>
+                                {selling ? `Sold by ${selling} shop${selling === 1 ? '' : 's'} here` : 'No shop here sells it'}
+                              </div>
+                            )}
                           </Td>
                           <Td>
                             {shops.length === 0 ? <span className="text-sm text-gray-400">None</span> : (
@@ -288,8 +331,12 @@ const LoosePricesPage = () => {
                           <Td align="right">
                             <div className="font-semibold">{formatCurrency(eff.price, { paise: eff.price % 1 !== 0 })}</div>
                             <Badge tone={eff.source === 'admin' ? 'brand' : eff.source === 'shops' ? 'success' : 'neutral'}>
-                              {eff.source === 'admin' ? 'Admin' : eff.source === 'shops' ? 'Shops' : 'Catalogue'}
+                              {kept ? 'Admin, kept' : eff.source === 'admin' ? 'Admin, this day' : eff.source === 'shops' ? 'Shops' : 'Catalogue'}
                             </Badge>
+                            {kept && row?.kept_from && <div className="mt-0.5 text-xs text-gray-500">since {row.kept_from}</div>}
+                            {eff.source === 'admin' && !kept && row?.kept_price != null && (
+                              <div className="mt-0.5 text-xs text-gray-500">then kept {formatCurrency(row.kept_price, { paise: row.kept_price % 1 !== 0 })}</div>
+                            )}
                           </Td>
                           {canEdit && (
                             <Td>
