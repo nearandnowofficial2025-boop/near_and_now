@@ -13,3 +13,13 @@ const fakeServiceRoleJwt = `eyJhbGciOiJIUzI1NiJ9.${Buffer.from(JSON.stringify({ 
 process.env.SUPABASE_URL ??= 'https://test.supabase.co';
 process.env.SUPABASE_ANON_KEY ??= 'test-anon-key';
 process.env.SUPABASE_SERVICE_ROLE_KEY ??= fakeServiceRoleJwt;
+
+/**
+ * Never let a test reach Twilio. config/database.ts loads backend/.env, so on a
+ * machine with real Twilio credentials the OTP tests (which expect "not
+ * configured" → 503) sent real SMS OTPs. Set, not ??=, so .env can't win:
+ * under NODE_ENV=test dotenv only fills variables that are not already set.
+ */
+process.env.TWILIO_ACCOUNT_SID = '';
+process.env.TWILIO_AUTH_TOKEN = '';
+process.env.TWILIO_SERVICE_SID = '';

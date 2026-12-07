@@ -72,7 +72,7 @@ describe('setShopCustomProductPrice', () => {
     const res = mockRes();
     await setShopCustomProductPrice(shopReq({ masterProductId: ITEM }, { base_price: 50, discounted_price: 40 }), res as any);
     expect(res.statusCode).toBe(status);
-    expect(res.body.code).toBe(code);
+    expect((res.body as any).code).toBe(code);
   });
 
   it('answers "not turned on" when the database function is not there yet', async () => {
@@ -101,8 +101,8 @@ describe('getShopCustomProducts', () => {
     installFakeSupabase(supabaseAdmin, responder(true));
     const res = mockRes();
     await getShopCustomProducts(shopReq({}), res as any);
-    expect(res.body.can_edit_prices).toBe(true);
-    const by = Object.fromEntries(res.body.items.map((i: any) => [i.name, i]));
+    expect((res.body as any).can_edit_prices).toBe(true);
+    const by = Object.fromEntries((res.body as any).items.map((i: any) => [i.name, i]));
     expect(by.Pickle.editable).toBe(true);
     expect(by.Dal.editable).toBe(false);
     expect(by.Shared.editable).toBe(false);
@@ -114,8 +114,8 @@ describe('getShopCustomProducts', () => {
     const res = mockRes();
     await getShopCustomProducts(shopReq({}), res as any);
     expect(res.statusCode).toBe(200);
-    expect(res.body.can_edit_prices).toBe(false);
-    expect(res.body.items.every((i: any) => i.editable === false)).toBe(true);
+    expect((res.body as any).can_edit_prices).toBe(false);
+    expect((res.body as any).items.every((i: any) => i.editable === false)).toBe(true);
   });
 
   it('gives the admin summary an empty change list before the migration', async () => {
