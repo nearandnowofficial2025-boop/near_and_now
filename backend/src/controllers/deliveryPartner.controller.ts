@@ -14,7 +14,7 @@ import { runInBackground } from '../utils/background.js';
 import { selectInChunks } from '../utils/selectInChunks.js';
 import { fetchAllRows } from '../utils/fetchAllRows.js';
 import { resolveEarningsWindow, summariseRiderEarnings, type EarningsOrder, type EarningsPayout } from '../utils/riderEarnings.js';
-import { codCollectionEnabled, getCodCollection, issueCodQr, publicCodCollection, recordCodCash } from '../services/codCollection.service.js';
+import { codCollectionEnabled, codQrEnabled, getCodCollection, issueCodQr, publicCodCollection, recordCodCash } from '../services/codCollection.service.js';
 import { RazorpayApiError } from '../services/payment.service.js';
 import {
   ALLOWED_DOC_MIME_TYPES,
@@ -1413,6 +1413,10 @@ export class DeliveryPartnerController {
   async createCodQr(req: Request, res: Response) {
     try {
       if (!codCollectionEnabled()) return res.status(404).json({ error: 'Doorstep collection is not enabled' });
+      // B13: no Razorpay call while QR Codes are not enabled on the account; the rider takes cash.
+      if (!codQrEnabled()) {
+        return res.status(409).json({ error: 'UPI QR payments are not available yet. Please collect cash.', code: 'COD_QR_UNAVAILABLE' });
+      }
       const riderId = req.riderId!;
       if (!(await requireApprovedRider(riderId))) {
         return res.status(403).json({ error: 'Your account is not yet approved by admin.' });

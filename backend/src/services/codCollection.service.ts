@@ -15,6 +15,14 @@ import { paymentService } from './payment.service.js';
 
 export const codCollectionEnabled = () => process.env.COD_COLLECTION_ENABLED === 'true';
 
+/**
+ * The UPI QR at the door needs Razorpay QR Codes, which are not enabled on the live account yet: every QR
+ * request came back "requested URL was not found" and the rider got a 502 (B13, docs/bug-register-2026-12.md).
+ * Off unless COD_QR_ENABLED=true; while off the QR is refused up front with "collect cash", and the app is told
+ * (qr_available) so it can hide the button. Set it once Razorpay has activated QR Codes.
+ */
+export const codQrEnabled = () => process.env.COD_QR_ENABLED === 'true';
+
 // Razorpay needs close_by a few minutes out; 15 min covers a doorstep payment.
 const qrTtlMinutes = () => Math.max(3, Number(process.env.COD_QR_TTL_MINUTES) || 15);
 // A QR closing within this window is replaced rather than shown again.
@@ -37,8 +45,10 @@ export type CodCollection = {
 
 /** What the rider app sees — never the Razorpay ids. */
 export function publicCodCollection(row: CodCollection | null) {
-  if (!row) return { status: 'none' as const };
+  const qr_available = codQrEnabled();
+  if (!row) return { status: 'none' as const, qr_available };
   return {
+    qr_available,
     status: row.status,
     method: row.method,
     amount_due: Number(row.amount_due),

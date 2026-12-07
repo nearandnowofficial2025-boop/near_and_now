@@ -4,6 +4,7 @@ import { sharedRateLimitStore } from '../utils/rateLimitStore.js';
 import multer from 'multer';
 import { DeliveryPartnerController, requireRider } from '../controllers/deliveryPartner.controller.js';
 import { MAX_DOC_SIZE_BYTES } from '../utils/deliveryPartnerVerificationDocuments.js';
+import { riderSupportContacts } from '../utils/supportContacts.js';
 
 const router = Router();
 const ctrl = new DeliveryPartnerController();
@@ -42,6 +43,9 @@ router.post('/signup/complete', ctrl.signupComplete.bind(ctrl));
 
 // All routes below require a valid rider session token
 router.use(requireRider);
+
+// Support numbers for the rider app's help screens (B12): from RIDER_SUPPORT_CONTACTS; empty = the app's built-in list.
+router.get('/support-contacts', (_req, res) => res.json({ success: true, contacts: riderSupportContacts() }));
 
 // Profile & status
 router.get('/profile',                                            ctrl.getProfile.bind(ctrl));

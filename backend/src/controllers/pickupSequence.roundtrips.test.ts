@@ -102,7 +102,8 @@ describe('getPickupSequence', () => {
       const { fake, res } = await call(COD, 'r1', 15);
       expect(fake.roundTrips()).toBe(2);
       expect(fake.on('order_cod_collections')).toHaveLength(1);
-      expect((res.body as any).order.cod_collection).toEqual({ status: 'none' });
+      // qr_available: COD_QR_ENABLED is unset here, so the UPI QR is off (B13).
+      expect((res.body as any).order.cod_collection).toEqual({ status: 'none', qr_available: false });
     } finally {
       if (saved === undefined) delete process.env.COD_COLLECTION_ENABLED; else process.env.COD_COLLECTION_ENABLED = saved;
     }

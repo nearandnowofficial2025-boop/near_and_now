@@ -199,7 +199,14 @@ export interface Customer {
 }
 
 // Products Management
-export async function getAdminProducts(): Promise<Product[]> {
+/** What the Reports page reads per product: category and image lookups, the product count and the in-stock count. */
+export const REPORT_PRODUCT_COLUMNS = 'id, name, category, image_url, is_active';
+/**
+ * Every master product, paged 1,000 at a time. `columns` limits what is read: the Reports page needs only
+ * REPORT_PRODUCT_COLUMNS, and `*` across the whole table (41k rows, ~2.4 KB each with descriptions and image
+ * lists) was the heaviest app query in pg_stat_statements (O3, docs/bug-register-2026-12.md).
+ */
+export async function getAdminProducts(columns = '*'): Promise<Product[]> {
   try {
     const batchSize = 1000;
     // Get the total row count first (head:true — no rows transferred) so the
@@ -226,7 +233,7 @@ export async function getAdminProducts(): Promise<Product[]> {
     const fetchPage = (page: number) =>
       getAdminClient()
         .from('master_products')
-        .select('*')
+        .select(columns)
         .order('created_at', { ascending: false })
         .order('id', { ascending: true })
         .range(page * batchSize, page * batchSize + batchSize - 1);

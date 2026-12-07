@@ -16,7 +16,7 @@ import {
   Layers,
   Award,
 } from 'lucide-react';
-import { getOrdersSince, getAdminProducts, getCategories, Order, OrderItem, Category } from '../../services/adminService';
+import { getOrdersSince, getAdminProducts, getCategories, Order, OrderItem, Category, REPORT_PRODUCT_COLUMNS } from '../../services/adminService';
 import { Product } from '../../services/supabase';
 import {
   PageHeader,
@@ -569,7 +569,7 @@ const ReportsPage = () => {
       // cross-app audit.
       const [ordersData, productsData, categoriesData] = await Promise.all([
         getOrdersSince(731),
-        getAdminProducts(),
+        getAdminProducts(REPORT_PRODUCT_COLUMNS),
         getCategories(),
       ]);
       if (requestId !== requestIdRef.current) return;

@@ -35,8 +35,18 @@ type State = {
   run_error?: string;
 };
 
-/** Read every 2 seconds, so an arming by another admin shows at once. Paused while the tab is hidden. */
-const POLL_MS = 2_000;
+/**
+ * Every 2 s while a shutdown is being armed, counting down or running, so an Abort is never late; every 10 s
+ * otherwise. It was 2 s always, which made this the busiest API route (30 calls a minute per open admin tab,
+ * each a function run plus ~4 DB calls) for a banner that is almost always hidden (O1,
+ * docs/bug-register-2026-12.md). The countdown starts only on the third arming, by which time the fast
+ * cadence is on; at worst an all-at-once arming shows 10 s late, leaving 20 s of the 30 s countdown.
+ * Paused while the tab is hidden.
+ */
+const POLL_ACTIVE_MS = 2_000;
+const POLL_IDLE_MS = 10_000;
+const pollDelay = (status: State['status']) =>
+  status === 'arming' || status === 'countdown' || status === 'executing' ? POLL_ACTIVE_MS : POLL_IDLE_MS;
 
 async function call(path: string, method: 'GET' | 'POST', body?: unknown): Promise<State> {
   const res = await fetch(apiUrl(`/api/admin/contingency${path}`), {
@@ -68,17 +78,19 @@ const ContingencyBanner = () => {
   // Poll. A failed poll keeps the last known state: a network blip must not hide a live shutdown.
   useEffect(() => {
     let stopped = false;
+    let lastStatus: State['status'] = 'idle';
     const tick = async () => {
       if (!document.hidden) {
         try {
           const next = await call('', 'GET');
           if (stopped) return;
+          lastStatus = next.status;
           apply(next);
         } catch {
           // Keep what is on screen.
         }
       }
-      if (!stopped) timer.current = window.setTimeout(tick, POLL_MS);
+      if (!stopped) timer.current = window.setTimeout(tick, pollDelay(lastStatus));
     };
     void tick();
     return () => {

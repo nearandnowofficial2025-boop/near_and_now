@@ -9,6 +9,7 @@ import type { Request } from 'express';
 import { supabaseAdmin } from '../config/database.js';
 import { notificationService } from './notification.service.js';
 import { paymentService } from './payment.service.js';
+import { publicCodCollection } from './codCollection.service.js';
 import { DeliveryPartnerController } from '../controllers/deliveryPartner.controller.js';
 import { installFakeSupabase, hasFilter, mockRes, type Call, type Result } from '../test/fakeSupabase.js';
 
@@ -36,9 +37,12 @@ function riderWorld(order: unknown, extra: (c: Call) => Result | undefined = () 
 }
 
 let savedFlag: string | undefined;
+let savedQrFlag: string | undefined;
 beforeEach(() => {
   savedFlag = process.env.COD_COLLECTION_ENABLED;
+  savedQrFlag = process.env.COD_QR_ENABLED;
   process.env.COD_COLLECTION_ENABLED = 'true';
+  process.env.COD_QR_ENABLED = 'true';
   vi.spyOn(console, 'log').mockImplementation(() => {});
   vi.spyOn(console, 'warn').mockImplementation(() => {});
   vi.spyOn(console, 'error').mockImplementation(() => {});
@@ -47,6 +51,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   if (savedFlag === undefined) delete process.env.COD_COLLECTION_ENABLED; else process.env.COD_COLLECTION_ENABLED = savedFlag;
+  if (savedQrFlag === undefined) delete process.env.COD_QR_ENABLED; else process.env.COD_QR_ENABLED = savedQrFlag;
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -85,6 +90,25 @@ describe('switched off (default)', () => {
     await ctrl.markDelivered(req(), res as never);
     expect(res.statusCode).toBe(200);
     expect(fake.on('order_cod_collections')).toHaveLength(0);
+  });
+});
+
+describe('QR switched off (B13: QR Codes not enabled on the live Razorpay account)', () => {
+  beforeEach(() => { delete process.env.COD_QR_ENABLED; });
+
+  it('refuses the QR with "collect cash" and never calls Razorpay', async () => {
+    const create = vi.spyOn(paymentService, 'createUpiQr');
+    const fake = riderWorld(codOrder());
+    const res = mockRes();
+    await ctrl.createCodQr(req(), res as never);
+    expect(res.statusCode).toBe(409);
+    expect(res.body).toMatchObject({ code: 'COD_QR_UNAVAILABLE' });
+    expect(create).not.toHaveBeenCalled();
+    expect(fake.on('order_cod_collections')).toHaveLength(0);
+  });
+
+  it('tells the app the QR is not available', () => {
+    expect(publicCodCollection(null)).toEqual({ status: 'none', qr_available: false });
   });
 });
 
@@ -236,7 +260,7 @@ describe('pickup-sequence with doorstep collection on', () => {
     });
     const res = mockRes();
     await ctrl.getPickupSequence(req(), res as never);
-    expect((res.body as any).order.cod_collection).toEqual({ status: 'none' });
+    expect((res.body as any).order.cod_collection).toEqual({ status: 'none', qr_available: true });
   });
 
   it('skips the lookup entirely for a prepaid order', async () => {
