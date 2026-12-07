@@ -17,6 +17,8 @@ router.get('/clusters', requireAdmin, requirePermission('products.view'), adminG
 router.post('/clusters', requireAdmin, requirePermission('products.edit'), adminCreateCluster);
 router.post('/clusters/sync', requireAdmin, requirePermission('products.edit'), adminSyncClusters);
 router.patch('/clusters/:id', requireAdmin, requirePermission('products.edit'), adminUpdateCluster);
+// The same change by PUT: the KeepCheck Android app's HTTP client cannot send PATCH.
+router.put('/clusters/:id', requireAdmin, requirePermission('products.edit'), adminUpdateCluster);
 router.post('/clusters/:id/archive', requireAdmin, requirePermission('products.edit'), adminArchiveCluster);
 router.post('/clusters/:id/restore', requireAdmin, requirePermission('products.edit'), adminRestoreCluster);
 
