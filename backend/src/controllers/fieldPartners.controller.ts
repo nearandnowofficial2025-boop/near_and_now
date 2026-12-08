@@ -13,8 +13,42 @@ import { Request, Response } from 'express';
 import { supabaseAdmin } from '../config/database.js';
 import { sendError } from '../utils/httpError.js';
 
-/** Matches admin_location_is_fresh() in the database. */
+/** Matches admin_location_is_fresh() in the database: how old a position may be for their work to be accepted. */
 export const FRESH_MINUTES = 15;
+
+/**
+ * How old a position may be for the map to call a field partner live.
+ * KeepCheck reports about once a minute, so three missed reports means the
+ * phone is offline, the app was killed, or location is off. Much shorter than
+ * FRESH_MINUTES on purpose: that one forgives a patch of bad signal while
+ * they work; this one says where they are now.
+ */
+export const LIVE_MINUTES = 3;
+
+/** True for "that column does not exist": migration 20261208050000 (stopped_at) has not been run yet. */
+function stopColumnMissing(error: { code?: string; message?: string } | null | undefined): boolean {
+  if (!error) return false;
+  return ['42703', 'PGRST204'].includes(String(error.code)) && /stopped_at/.test(error.message ?? '');
+}
+
+/**
+ * Marks a field partner's location sharing as stopped, keeping the last
+ * position. Used when KeepCheck says so and when they sign out. Never throws:
+ * without it the map still drops them after LIVE_MINUTES.
+ */
+export async function markFieldLocationStopped(adminId: string | undefined): Promise<void> {
+  if (!adminId) return;
+  try {
+    const { error } = await supabaseAdmin
+      .from('admin_live_locations')
+      .update({ stopped_at: new Date().toISOString() })
+      .eq('admin_id', adminId)
+      .is('stopped_at', null);
+    if (error && !stopColumnMissing(error) && !migrationMissing(error)) console.error('markFieldLocationStopped failed:', error);
+  } catch (err) {
+    console.error('markFieldLocationStopped failed:', err);
+  }
+}
 
 /** True for "that table does not exist": the migration has not been run yet. */
 function migrationMissing(error: { code?: string; message?: string } | null | undefined): boolean {
@@ -52,14 +86,19 @@ export async function reportFieldLocation(req: Request, res: Response) {
     const accuracy = coordinate(body.accuracy, 0, 1_000_000);
     const now = new Date();
 
-    const { error } = await supabaseAdmin.from('admin_live_locations').upsert({
+    const row = {
       admin_id: req.adminId,
       latitude,
       longitude,
       accuracy_m: accuracy,
       recorded_at: fixTime(body.recorded_at, now),
       received_at: now.toISOString(),
-    }, { onConflict: 'admin_id' });
+    };
+    // A position arriving means sharing is on again.
+    let { error } = await supabaseAdmin.from('admin_live_locations').upsert({ ...row, stopped_at: null }, { onConflict: 'admin_id' });
+    if (stopColumnMissing(error)) {
+      ({ error } = await supabaseAdmin.from('admin_live_locations').upsert(row, { onConflict: 'admin_id' }));
+    }
     if (error) {
       if (migrationMissing(error)) return res.status(503).json({ error: MIGRATION_MESSAGE });
       throw error;
@@ -68,6 +107,13 @@ export async function reportFieldLocation(req: Request, res: Response) {
   } catch (err) {
     return sendError(res, 'fieldPartners.reportFieldLocation', 'Could not save the location', err);
   }
+}
+
+// POST /api/admin/field/location/stop
+// KeepCheck: location was switched off on the phone, or the permission was taken away.
+export async function stopFieldLocation(req: Request, res: Response) {
+  await markFieldLocationStopped(req.adminId);
+  res.json({ ok: true });
 }
 
 // GET /api/admin/field/locations — super admins only.
@@ -95,7 +141,7 @@ export async function getFieldLocations(req: Request, res: Response) {
     if (ids.length > 0) {
       const { data: rows, error } = await supabaseAdmin
         .from('admin_live_locations')
-        .select('admin_id, latitude, longitude, accuracy_m, recorded_at, received_at')
+        .select('*')
         .in('admin_id', ids);
       if (error) {
         if (migrationMissing(error)) return res.status(503).json({ error: MIGRATION_MESSAGE });
@@ -108,10 +154,12 @@ export async function getFieldLocations(req: Request, res: Response) {
     res.json({
       now: new Date(now).toISOString(),
       fresh_minutes: FRESH_MINUTES,
+      live_minutes: LIVE_MINUTES,
       partners: (partners ?? []).map((p) => {
         const admin = p as { id: string; full_name: string; email: string; status: string; last_login_at: string | null };
         const loc = byAdmin.get(admin.id);
         const receivedAt = loc ? String(loc.received_at) : null;
+        const stoppedAt = loc && loc.stopped_at ? String(loc.stopped_at) : null;
         return {
           id: admin.id,
           name: admin.full_name,
@@ -123,8 +171,9 @@ export async function getFieldLocations(req: Request, res: Response) {
           accuracy_m: loc && loc.accuracy_m !== null ? Number(loc.accuracy_m) : null,
           recorded_at: loc ? String(loc.recorded_at) : null,
           received_at: receivedAt,
-          // Live = a position reached us inside the window the database enforces.
-          live: receivedAt !== null && now - new Date(receivedAt).getTime() < FRESH_MINUTES * 60_000,
+          stopped_at: stoppedAt,
+          // Live = positions are arriving now: not stopped (signed out, location off), and one came in the last few minutes.
+          live: receivedAt !== null && stoppedAt === null && now - new Date(receivedAt).getTime() < LIVE_MINUTES * 60_000,
         };
       }),
     });

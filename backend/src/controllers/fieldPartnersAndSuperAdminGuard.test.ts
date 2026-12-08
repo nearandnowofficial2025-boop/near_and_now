@@ -8,7 +8,7 @@ import bcrypt from 'bcryptjs';
 import { supabaseAdmin } from '../config/database.js';
 import { hasPermission, ROLE_PERMISSIONS } from '../utils/adminPermissions.js';
 import { AdminController } from './admin.controller.js';
-import { coordinate, fixTime, getFieldLocations, reportFieldLocation } from './fieldPartners.controller.js';
+import { coordinate, fixTime, getFieldLocations, reportFieldLocation, stopFieldLocation } from './fieldPartners.controller.js';
 import { getStoreStatus, setStoreApproval } from './adminStores.controller.js';
 import { requireAnyPermission, requirePermission } from '../middleware/adminAuth.middleware.js';
 import { installFakeSupabase, mockRes, type Result } from '../test/fakeSupabase.js';
@@ -278,5 +278,69 @@ describe('approving a store through the backend', () => {
     const res = mockRes();
     await setStoreApproval(fp({ approved: 'yes' }), res as any);
     expect(res.statusCode).toBe(400);
+  });
+});
+
+describe('a field partner stops being live when sharing stops', () => {
+  const PARTNER = [{ id: 'a', full_name: 'Asha', email: 'a@x', status: 'active', last_login_at: null }];
+  const liveOf = async (row: object) => {
+    installFakeSupabase(supabaseAdmin, (c) => (c.table === 'admins' ? ok(PARTNER) : ok([{ admin_id: 'a', latitude: '22.5', longitude: '88.3', accuracy_m: null, ...row }])));
+    const res = mockRes();
+    await getFieldLocations(req({}), res as any);
+    return (res.body as any).partners[0];
+  };
+  const ago = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
+
+  it('phone offline or app killed: not live once three minutes pass without a position', async () => {
+    expect((await liveOf({ recorded_at: ago(2), received_at: ago(2) })).live).toBe(true);
+    expect((await liveOf({ recorded_at: ago(4), received_at: ago(4) })).live).toBe(false);
+  });
+
+  it('signed out or location switched off: not live at once, last position kept', async () => {
+    const p = await liveOf({ recorded_at: ago(0.5), received_at: ago(0.5), stopped_at: ago(0.1) });
+    expect(p.live).toBe(false);
+    expect(p.latitude).toBe(22.5);
+    expect(p.stopped_at).not.toBeNull();
+  });
+
+  it('the stop route and signing out mark the location stopped', async () => {
+    let fake = installFakeSupabase(supabaseAdmin, () => ok(null));
+    let res = mockRes();
+    await stopFieldLocation(req({ adminId: 'fp1', adminRole: 'field_partner' }), res as any);
+    expect(res.statusCode).toBe(200);
+    const stop = fake.calls.find((c) => c.table === 'admin_live_locations' && c.op === 'update');
+    expect((stop?.payload as any).stopped_at).toBeTruthy();
+
+    fake = installFakeSupabase(supabaseAdmin, () => ok(null));
+    res = mockRes();
+    await new AdminController().logout(req({ adminId: 'fp1', adminRole: 'field_partner', headers: { 'x-admin-token': 't' } }), res as any);
+    expect(fake.calls.some((c) => c.table === 'admin_live_locations' && c.op === 'update')).toBe(true);
+
+    fake = installFakeSupabase(supabaseAdmin, () => ok(null));
+    await new AdminController().logout(req({ adminRole: 'admin', headers: { 'x-admin-token': 't' } }), mockRes() as any);
+    expect(fake.on('admin_live_locations')).toHaveLength(0);
+  });
+
+  it('a new position clears the stop, and still saves before the stopped_at column exists', async () => {
+    let fake = installFakeSupabase(supabaseAdmin, () => ok(null));
+    await reportFieldLocation(req({ adminId: 'fp1', body: { latitude: 22.5, longitude: 88.3 } }), mockRes() as any);
+    expect((fake.on('admin_live_locations')[0].payload as any).stopped_at).toBeNull();
+
+    let n = 0;
+    fake = installFakeSupabase(supabaseAdmin, () => (n++ === 0 ? { data: null, error: { code: 'PGRST204', message: "Could not find the 'stopped_at' column" } } : ok(null)));
+    const res = mockRes();
+    await reportFieldLocation(req({ adminId: 'fp1', body: { latitude: 22.5, longitude: 88.3 } }), res as any);
+    expect(res.statusCode).toBe(200);
+    expect(fake.on('admin_live_locations')).toHaveLength(2);
+    expect('stopped_at' in (fake.on('admin_live_locations')[1].payload as object)).toBe(false);
+  });
+
+  it('a stopped location does not count as fresh for their work', async () => {
+    installFakeSupabase(supabaseAdmin, (c) => (c.table === 'admin_live_locations' ? ok({ received_at: ago(1), stopped_at: ago(0.5) }) : ok(null)));
+    const res = mockRes();
+    let reached = false;
+    await requirePermission('store_verification.edit')(req({ adminId: 'fp1', adminRole: 'field_partner' }), res as any, () => { reached = true; });
+    expect(reached).toBe(false);
+    expect((res.body as any).code).toBe('location_required');
   });
 });

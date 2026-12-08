@@ -119,11 +119,14 @@ async function fieldLocationIsFresh(adminId: string | undefined): Promise<boolea
   if (!adminId) return false;
   const { data, error } = await supabaseAdmin
     .from('admin_live_locations')
-    .select('received_at')
+    .select('*')
     .eq('admin_id', adminId)
     .maybeSingle();
   if (error) throw error;
-  const at = data ? new Date((data as { received_at: string }).received_at).getTime() : NaN;
+  const row = data as { received_at: string; stopped_at?: string | null } | null;
+  // Stopped on purpose (location switched off, signed out): not live, however recent the last position.
+  if (!row || row.stopped_at) return false;
+  const at = new Date(row.received_at).getTime();
   return Number.isFinite(at) && Date.now() - at <= FIELD_LOCATION_FRESH_MINUTES * 60_000;
 }
 

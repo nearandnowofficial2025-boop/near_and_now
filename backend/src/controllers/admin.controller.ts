@@ -5,6 +5,7 @@ import bcrypt from 'bcryptjs';
 import { supabaseAdmin } from '../config/database.js';
 import { sendError } from '../utils/httpError.js';
 import { ADMIN_ROLES } from '../utils/adminPermissions.js';
+import { markFieldLocationStopped } from './fieldPartners.controller.js';
 
 /**
  * Same strength rules already defined (but only ever enforced client-side,
@@ -227,6 +228,8 @@ export class AdminController {
           .update({ logged_out_at: new Date().toISOString() })
           .eq('session_token', token).is('logged_out_at', null);
       }
+      // A field partner who signs out is no longer sharing their location: the map must not show them as live.
+      if (req.adminRole === 'field_partner') await markFieldLocationStopped(req.adminId);
       const { data: admin } = await supabaseAdmin.from('admins').select('email').eq('id', req.adminId).maybeSingle();
       await supabaseAdmin.from('audit_logs').insert({
         admin_id: req.adminId,
