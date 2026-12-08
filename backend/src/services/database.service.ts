@@ -1336,6 +1336,13 @@ export class DatabaseService {
     // Every write below (the order, its lines, every store's offer and the
     // status history) happens inside one Postgres function call, so it is one
     // transaction: all of it or none of it (place_broadcast_order).
+    // B19: the coupon is reserved before the order exists, under its row lock, so two checkouts at once can't
+    // both use a single-use coupon. Released if placing fails, attached to the order once placed.
+    let couponReservationId: string | null = null;
+    if (appliedCouponId) {
+      couponReservationId = await this.reserveCoupon(appliedCouponId, orderData.user_id, trustedDiscountAmount);
+    }
+
     const { data: rpcResult, error: rpcError } = await supabaseAdmin.rpc('place_broadcast_order', {
       p_customer_order: {
         customer_id: orderData.user_id,
@@ -1377,16 +1384,19 @@ export class DatabaseService {
     });
 
     if (rpcError || !rpcResult) {
+      if (couponReservationId) await this.releaseCouponReservation(couponReservationId);
       throw new Error(rpcError?.message || 'Failed to create order');
     }
     const orderId: string = (rpcResult as { id: string }).id;
     const placedAt: string | undefined = (rpcResult as { placed_at?: string }).placed_at;
 
-    if (appliedCouponId) {
-      // Non-fatal by design (recordCouponUsage logs its own errors internally
-      // rather than throwing) — the order itself is already placed at this
-      // point, so a redemption-recording hiccup shouldn't fail the checkout.
-      await this.recordCouponUsage(appliedCouponId, orderData.user_id, orderId);
+    if (couponReservationId) {
+      // The order is placed: a failure here is logged, never undone (the reservation stays counted).
+      const { error: attachErr } = await supabaseAdmin.rpc('attach_coupon_redemption', {
+        p_redemption_id: couponReservationId,
+        p_order_id: orderId,
+      });
+      if (attachErr) console.error('[COUPON] could not attach the redemption to its order', { couponReservationId, orderId, error: attachErr });
     }
 
     // Notify each shopkeeper a new order is waiting. Previously this call only
@@ -1603,7 +1613,7 @@ export class DatabaseService {
     if (error) throw error;
 
     if (!coupon) {
-      throw new Error(`Coupon code "${code}" is not valid or is no longer active`);
+      throw new AppError(`Coupon code "${code}" is not valid or is no longer active`, 400, { code: 'COUPON_INVALID' });
     }
 
     const now = new Date();
@@ -1611,15 +1621,15 @@ export class DatabaseService {
     const validUntil = coupon.valid_until ? new Date(coupon.valid_until) : null;
 
     if (now < validFrom || (validUntil && now > validUntil)) {
-      throw new Error('Coupon has expired or is not yet valid');
+      throw new AppError('Coupon has expired or is not yet valid', 400, { code: 'COUPON_INVALID' });
     }
 
     if (coupon.min_order_value && orderTotal !== undefined && orderTotal < coupon.min_order_value) {
-      throw new Error(`Minimum order value of ₹${coupon.min_order_value} required for this coupon`);
+      throw new AppError(`Minimum order value of ₹${coupon.min_order_value} required for this coupon`, 400, { code: 'COUPON_INVALID' });
     }
 
     if (coupon.usage_limit && coupon.usage_count >= coupon.usage_limit) {
-      throw new Error('Coupon usage limit reached');
+      throw new AppError('Coupon usage limit reached', 409, { code: 'COUPON_USED_UP' });
     }
 
     const { data: redemptions, error: redemptionError } = await supabaseAdmin
@@ -1631,7 +1641,7 @@ export class DatabaseService {
     if (redemptionError) throw redemptionError;
 
     if (redemptions && redemptions.length >= coupon.per_user_limit) {
-      throw new Error('You have already used this coupon');
+      throw new AppError('You have already used this coupon', 409, { code: 'COUPON_USED_UP' });
     }
 
     if (coupon.applies_to_first_n_orders) {
@@ -1644,11 +1654,36 @@ export class DatabaseService {
       if (orderError) throw orderError;
 
       if (orders && orders.length >= coupon.applies_to_first_n_orders) {
-        throw new Error('This coupon is only valid for first orders');
+        throw new AppError('This coupon is only valid for first orders', 400, { code: 'COUPON_INVALID' });
       }
     }
 
     return coupon as Coupon;
+  }
+
+  /**
+   * Reserves one use of the coupon before the order is placed (B19). record_coupon_redemption_if_available checks
+   * usage_limit and per_user_limit under the coupon's row lock and stores the redemption with its discount; it
+   * returns null when a limit is reached. Before 8 Dec 2026 the redemption was written after placing and its insert
+   * always failed (discount_amount NOT NULL), so the limits never applied.
+   */
+  private async reserveCoupon(couponId: string, customerId: string, discountAmount: number): Promise<string> {
+    const { data, error } = await supabaseAdmin.rpc('record_coupon_redemption_if_available', {
+      p_coupon_id: couponId,
+      p_customer_id: customerId,
+      p_order_id: null,
+      p_discount_amount: discountAmount,
+    });
+    if (error) throw error;
+    if (!data) {
+      throw new AppError('This coupon has just been used up. Remove it and place your order again.', 409, { code: 'COUPON_USED_UP' });
+    }
+    return String(data);
+  }
+
+  private async releaseCouponReservation(redemptionId: string): Promise<void> {
+    const { error } = await supabaseAdmin.rpc('release_coupon_redemption', { p_redemption_id: redemptionId });
+    if (error) console.error('[COUPON] could not release a reservation after a failed placement', { redemptionId, error });
   }
 
   async recordCouponUsage(couponId: string, customerId: string, orderId: string) {

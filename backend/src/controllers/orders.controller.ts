@@ -12,7 +12,7 @@ import { notificationService } from '../services/notification.service.js';
 import { payRiderForDeliveredOrder } from './deliveryPartner.controller.js';
 import { broadcastToNearbyDrivers } from './shopkeeper.controller.js';
 import { resolveOrderLine, type OrderLineMaster } from '../utils/quantity.js';
-import { sendError } from '../utils/httpError.js';
+import { AppError, sendError } from '../utils/httpError.js';
 import { runInBackground } from '../utils/background.js';
 import { gstinRejectionMessage, verifyGstin } from '../services/gstVerification.service.js';
 import { haversineKm } from '../utils/geo.js';
@@ -137,7 +137,8 @@ export class OrdersController {
       if (msg === CHECKOUT_PRICE_MISMATCH_MESSAGE || msg === CHECKOUT_UPDATE_APP_MESSAGE) {
         return res.status(409).json({ error: msg, code: 'PRICE_CHANGED' });
       }
-      const status =
+      // A refusal that carries its own 4xx (coupon refusals, B19) keeps it: apps replace any 5xx with generic text.
+      const status = error instanceof AppError && error.status < 500 ? error.status :
         msg.includes('not available') ||
         msg.includes('No store') ||
         msg.includes('verify delivery') ||

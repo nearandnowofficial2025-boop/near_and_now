@@ -7,6 +7,7 @@
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { supabaseAdmin } from '../config/database.js';
+import { AppError } from '../utils/httpError.js';
 import { databaseService } from './database.service.js';
 import { notificationService } from './notification.service.js';
 import { installFakeSupabase, type Call, type Result } from '../test/fakeSupabase.js';
@@ -25,7 +26,7 @@ beforeEach(() => {
 });
 afterEach(() => vi.restoreAllMocks());
 
-type Fail = 'orderCode' | 'stores' | 'noStores' | 'stock' | 'prices' | 'couponInvalid' | 'duplicate';
+type Fail = 'orderCode' | 'stores' | 'noStores' | 'stock' | 'prices' | 'couponInvalid' | 'duplicate' | 'couponUsedUp' | 'placeFails';
 
 function setup(fails: Fail[] = []) {
   const has = (f: Fail) => fails.includes(f);
@@ -62,8 +63,13 @@ function setup(fails: Fail[] = []) {
         }
         return ok([]);
       case 'rpc:place_broadcast_order':
+        if (has('placeFails')) return fail('place_broadcast_order failed');
         return ok({ id: 'order-1', placed_at: '2026-10-05T10:00:00Z' });
       case 'rpc:record_coupon_redemption_if_available':
+        return ok(has('couponUsedUp') ? null : 'redemption-1'); // the reservation id, or null at a limit (B19)
+      case 'rpc:release_coupon_redemption':
+        return ok(true);
+      case 'rpc:attach_coupon_redemption':
         return ok(true);
       default:
         return undefined;
@@ -251,10 +257,31 @@ describe('placeCheckoutOrder', () => {
     expect(fake.calls.map((c) => c.table)).toEqual(['rpc:generate_next_order_number']);
   });
 
-  it('round trips: 7 sequential for a checkout with a coupon (was 11)', async () => {
+  // B19: the coupon is reserved before the order exists.
+  it('refuses with 409 COUPON_USED_UP and places nothing when the coupon was just used up', async () => {
+    const fake = installFakeSupabase(supabaseAdmin, setup(['couponUsedUp']));
+    const err = await databaseService.placeCheckoutOrder(ORDER as never).then(() => null, (e: unknown) => e);
+    expect(err).toBeInstanceOf(AppError);
+    expect(err).toMatchObject({ status: 409, code: 'COUPON_USED_UP' });
+    expect(fake.on('rpc:place_broadcast_order')).toHaveLength(0);
+  });
+
+  it('gives the reservation back when placing the order fails', async () => {
+    const { fake, error } = await place(['placeFails']);
+    expect(error).toMatch(/place_broadcast_order failed/);
+    expect(fake.on('rpc:release_coupon_redemption')[0].payload).toMatchObject({ p_redemption_id: 'redemption-1' });
+    expect(fake.on('rpc:attach_coupon_redemption')).toHaveLength(0);
+  });
+
+  it('round trips: 8 sequential for a checkout with a coupon (was 11)', async () => {
+    // 8, not 7, since B19: the coupon is reserved before placing and the order attached after (the old
+    // post-placement record was one call, and always failed). Correct coupon limits cost one round trip.
     const { fake, error } = await place([], ORDER, 15);
     expect(error).toBeNull();
-    expect(fake.roundTrips()).toBe(7);
+    expect(fake.roundTrips()).toBe(8);
+    const reserve = fake.on('rpc:record_coupon_redemption_if_available')[0];
+    expect(reserve.payload).toMatchObject({ p_coupon_id: 'cp1', p_order_id: null });
+    expect(fake.on('rpc:attach_coupon_redemption')[0].payload).toMatchObject({ p_redemption_id: 'redemption-1', p_order_id: 'order-1' });
   });
 });
 
