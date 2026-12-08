@@ -100,6 +100,35 @@ export async function requireAdmin(req: Request, res: Response, next: NextFuncti
  * admin-management, generalized to every permission string in adminPermissions.ts.
  */
 export function requirePermission(permission: string) {
+  return requireAnyPermission(permission);
+}
+
+/** How long a field partner's last reported position counts as live. Matches admin_location_is_fresh() in the database. */
+export const FIELD_LOCATION_FRESH_MINUTES = 15;
+export const LOCATION_REQUIRED_MESSAGE =
+  'Turn on location for KeepCheck to continue. Your location has not reached us in the last 15 minutes.';
+
+/**
+ * A field partner works only while their live location is reaching us
+ * (migration 20261208030000). The database enforces that for the store
+ * entries; this enforces it for everything they do through the backend:
+ * documents, photos, payout details, approval. Reporting the location itself
+ * is exempt, or they could never start.
+ */
+async function fieldLocationIsFresh(adminId: string | undefined): Promise<boolean> {
+  if (!adminId) return false;
+  const { data, error } = await supabaseAdmin
+    .from('admin_live_locations')
+    .select('received_at')
+    .eq('admin_id', adminId)
+    .maybeSingle();
+  if (error) throw error;
+  const at = data ? new Date((data as { received_at: string }).received_at).getTime() : NaN;
+  return Number.isFinite(at) && Date.now() - at <= FIELD_LOCATION_FRESH_MINUTES * 60_000;
+}
+
+/** As requirePermission, satisfied by any one of the permissions. A missing one is reported as the first. */
+export function requireAnyPermission(...permissions: string[]) {
   return async (req: Request, res: Response, next: NextFunction) => {
     try {
       // requireAdmin already read this admin's row (and rejected it unless
@@ -119,8 +148,13 @@ export function requirePermission(permission: string) {
         role = (caller as { role: string }).role;
       }
 
-      if (!hasPermission(role, permission)) {
-        return res.status(403).json({ error: `Missing permission: ${permission}` });
+      const granted = permissions.find((p) => hasPermission(role as string, p));
+      if (!granted) {
+        return res.status(403).json({ error: `Missing permission: ${permissions[0]}` });
+      }
+
+      if (role === 'field_partner' && granted !== 'field_location.report' && !(await fieldLocationIsFresh(req.adminId))) {
+        return res.status(403).json({ error: LOCATION_REQUIRED_MESSAGE, code: 'location_required' });
       }
 
       next();

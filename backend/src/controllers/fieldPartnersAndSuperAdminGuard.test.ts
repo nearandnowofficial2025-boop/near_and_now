@@ -9,6 +9,8 @@ import { supabaseAdmin } from '../config/database.js';
 import { hasPermission, ROLE_PERMISSIONS } from '../utils/adminPermissions.js';
 import { AdminController } from './admin.controller.js';
 import { coordinate, fixTime, getFieldLocations, reportFieldLocation } from './fieldPartners.controller.js';
+import { getStoreStatus, setStoreApproval } from './adminStores.controller.js';
+import { requireAnyPermission, requirePermission } from '../middleware/adminAuth.middleware.js';
 import { installFakeSupabase, mockRes, type Result } from '../test/fakeSupabase.js';
 
 const ok = (data: unknown): Result => ({ data, error: null });
@@ -16,15 +18,19 @@ afterEach(() => vi.restoreAllMocks());
 const req = (over: object) => ({ params: {}, body: {}, query: {}, headers: {}, adminId: 'me', adminRole: 'super_admin', ...over }) as unknown as Request;
 
 describe('field_partner permissions', () => {
-  it('may enter store details and report location, and nothing else', () => {
-    expect(hasPermission('field_partner', 'store_entry.edit')).toBe(true);
-    expect(hasPermission('field_partner', 'field_location.report')).toBe(true);
-    const everyOther = new Set(Object.values(ROLE_PERMISSIONS).flat().filter((p) => p !== '*' && !p.startsWith('store_entry') && !p.startsWith('field_location')));
-    for (const p of everyOther) {
-      const concrete = p.replace('.*', '.edit');
-      expect(hasPermission('field_partner', concrete), concrete).toBe(false);
+  it('may onboard stores and report location, and nothing else', () => {
+    for (const p of ['store_entry.edit', 'field_location.report', 'store_verification.view', 'store_verification.edit', 'store_billing.edit']) {
+      expect(hasPermission('field_partner', p), p).toBe(true);
     }
-    expect(hasPermission('field_partner', 'store_verification.edit')).toBe(false);
+    const own = ['store_entry', 'field_location', 'store_verification', 'store_billing'];
+    const everyOther = new Set(Object.values(ROLE_PERMISSIONS).flat().filter((p) => p !== '*' && !own.some((o) => p.startsWith(`${o}.`))));
+    expect(everyOther.size).toBeGreaterThan(10);
+    for (const p of everyOther) {
+      for (const concrete of [p.replace('.*', '.edit'), p.replace('.*', '.view')]) {
+        expect(hasPermission('field_partner', concrete), concrete).toBe(false);
+      }
+    }
+    expect(hasPermission('field_partner', 'profile_change_requests.edit')).toBe(false);
     expect(hasPermission('field_partner', 'contingency.arm')).toBe(false);
   });
 
@@ -155,5 +161,122 @@ describe('live location', () => {
     expect(partners.map((p: any) => p.live)).toEqual([true, false, false]);
     expect(partners[0].latitude).toBe(22.5);
     expect(partners[2].latitude).toBeNull();
+  });
+});
+
+describe('a field partner needs a live location for everything but reporting it', () => {
+  const run = async (permissions: string[], role: string, location: Result) => {
+    const fake = installFakeSupabase(supabaseAdmin, (c) => (c.table === 'admin_live_locations' ? location : ok(null)));
+    const res = mockRes();
+    let reached = false;
+    const guard = permissions.length === 1 ? requirePermission(permissions[0]) : requireAnyPermission(...permissions);
+    await guard(req({ adminId: 'fp1', adminRole: role }), res as any, () => { reached = true; });
+    return { res, reached, locationReads: fake.on('admin_live_locations').length };
+  };
+  const at = (minutesAgo: number) => ok({ received_at: new Date(Date.now() - minutesAgo * 60_000).toISOString() });
+
+  it('lets them through with a fresh location', async () => {
+    expect((await run(['store_verification.edit'], 'field_partner', at(2))).reached).toBe(true);
+  });
+
+  it('refuses with no location or a stale one, and says why', async () => {
+    for (const location of [ok(null), at(16)]) {
+      const r = await run(['store_verification.edit'], 'field_partner', location);
+      expect(r.reached).toBe(false);
+      expect(r.res.statusCode).toBe(403);
+      expect((r.res.body as any).code).toBe('location_required');
+    }
+  });
+
+  it('lets them report a location without having one', async () => {
+    const r = await run(['field_location.report'], 'field_partner', ok(null));
+    expect(r.reached).toBe(true);
+    expect(r.locationReads).toBe(0);
+  });
+
+  it('still refuses what the role does not have, before looking at the location', async () => {
+    const r = await run(['orders.view'], 'field_partner', at(1));
+    expect(r.reached).toBe(false);
+    expect(r.res.body).toEqual({ error: 'Missing permission: orders.view' });
+    expect(r.locationReads).toBe(0);
+  });
+
+  it('saves payout details through the second permission of the billing route', async () => {
+    expect((await run(['profile_change_requests.edit', 'store_billing.edit'], 'field_partner', at(1))).reached).toBe(true);
+    expect((await run(['profile_change_requests.edit', 'store_billing.edit'], 'viewer', at(1))).res.body).toEqual({ error: 'Missing permission: profile_change_requests.edit' });
+  });
+
+  it('never asks other roles for a location', async () => {
+    const r = await run(['store_verification.edit'], 'admin', ok(null));
+    expect(r.reached).toBe(true);
+    expect(r.locationReads).toBe(0);
+  });
+});
+
+describe('approving a store through the backend', () => {
+  const REQUIRED = ['aadhaar_front', 'aadhaar_back', 'pan_front', 'pan_back'];
+  const world = (store: object | null, approvedDocs: string[]) => installFakeSupabase(supabaseAdmin, (c) => {
+    if (c.table === 'stores' && c.op === 'select') return ok(store);
+    if (c.table === 'stores' && c.op === 'update') return ok([{ id: 's1' }]);
+    if (c.table === 'store_verification_documents') return ok(REQUIRED.map((d) => ({ doc_type: d, status: approvedDocs.includes(d) ? 'approved' : 'pending' })));
+    return ok(null);
+  });
+  const updates = (fake: { calls: { table: string; op: string; payload?: unknown }[] }) => fake.calls.filter((c) => c.table === 'stores' && c.op === 'update');
+  const fp = (body: object) => req({ params: { id: 's1' }, body, adminId: 'fp1', adminRole: 'field_partner' });
+
+  it('a field partner approves a store whose Aadhaar and PAN are approved', async () => {
+    const fake = world({ id: 's1', is_approved: false }, REQUIRED);
+    const res = mockRes();
+    await setStoreApproval(fp({ approved: true }), res as any);
+    expect(res.statusCode).toBe(200);
+    expect(updates(fake)).toHaveLength(1);
+    expect(updates(fake)[0].payload).toMatchObject({ is_approved: true, approved_by: 'fp1' });
+    expect(fake.calls.some((c) => c.table === 'audit_logs' && c.op === 'insert')).toBe(true);
+  });
+
+  it('refuses while a required document is not approved', async () => {
+    const fake = world({ id: 's1', is_approved: false }, ['aadhaar_front', 'aadhaar_back', 'pan_front']);
+    const res = mockRes();
+    await setStoreApproval(fp({ approved: true }), res as any);
+    expect(res.statusCode).toBe(409);
+    expect((res.body as any).missing).toEqual(['pan_back']);
+    expect(updates(fake)).toHaveLength(0);
+  });
+
+  it('a field partner cannot take an approval back; an admin can', async () => {
+    let fake = world({ id: 's1', is_approved: true }, REQUIRED);
+    let res = mockRes();
+    await setStoreApproval(fp({ approved: false }), res as any);
+    expect(res.statusCode).toBe(403);
+    expect(updates(fake)).toHaveLength(0);
+
+    fake = world({ id: 's1', is_approved: true }, REQUIRED);
+    res = mockRes();
+    await setStoreApproval(req({ params: { id: 's1' }, body: { approved: false }, adminRole: 'admin' }), res as any);
+    expect(res.statusCode).toBe(200);
+    expect(updates(fake)[0].payload).toEqual({ is_approved: false, approved_at: null, approved_by: null });
+  });
+
+  it('does nothing when the store is already in that state, and 404s a missing or deleted store', async () => {
+    let fake = world({ id: 's1', is_approved: true }, []);
+    let res = mockRes();
+    await setStoreApproval(fp({ approved: true }), res as any);
+    expect(res.body).toMatchObject({ success: true, changed: false });
+    expect(updates(fake)).toHaveLength(0);
+
+    fake = world(null, REQUIRED);
+    res = mockRes();
+    await setStoreApproval(fp({ approved: true }), res as any);
+    expect(res.statusCode).toBe(404);
+    res = mockRes();
+    await getStoreStatus(fp({}), res as any);
+    expect(res.statusCode).toBe(404);
+  });
+
+  it('rejects a body without a boolean', async () => {
+    world({ id: 's1', is_approved: false }, REQUIRED);
+    const res = mockRes();
+    await setStoreApproval(fp({ approved: 'yes' }), res as any);
+    expect(res.statusCode).toBe(400);
   });
 });

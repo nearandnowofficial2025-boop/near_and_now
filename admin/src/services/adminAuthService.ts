@@ -121,9 +121,9 @@ const ROLE_PERMISSIONS: Record<Admin['role'], string[]> = {
     'support_messages.view',
     'reviews.view'
   ],
-  // Field partners work in the KeepCheck app only (store details they key in
-  // themselves). Nothing in this panel is open to them; signing in here is refused.
-  field_partner: ['store_entry.*', 'field_location.report']
+  // Field partners work in the KeepCheck app only, where they onboard stores
+  // the shopkeeper has registered. Signing in to this panel is refused.
+  field_partner: ['store_entry.*', 'field_location.report', 'store_verification.*', 'store_billing.edit']
 };
 
 // Authenticate admin — verification + session issuance happen server-side
@@ -404,7 +404,7 @@ export function getRoleDescription(role: Admin['role']): string {
     admin: 'Can manage products, orders, categories, and customers',
     manager: 'Can view and update orders, limited product access',
     viewer: 'Read-only access to dashboard and reports',
-    field_partner: 'KeepCheck app only: adds store details shop to shop, with live location on. No access to this panel.'
+    field_partner: 'KeepCheck app only: onboards registered stores (details, documents, photos, payout details, approval) with live location on. Cannot add a store. No access to this panel.'
   };
   return descriptions[role];
 }

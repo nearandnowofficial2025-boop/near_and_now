@@ -80,11 +80,21 @@ export const ROLE_PERMISSIONS: Record<AdminRole, string[]> = {
     'support_messages.view',
     'reviews.view',
   ],
-  // Marketing partners who go shop to shop with the KeepCheck app. They key in
-  // store details (their own entries only: the rule is in the database
-  // functions of migration 20261208030000) and report where they are. No
-  // other permission, so every requirePermission route refuses them.
-  field_partner: ['store_entry.*', 'field_location.report'],
+  // Marketing partners who go from store to store with the KeepCheck app and
+  // carry out the whole onboarding of stores the shopkeeper has registered:
+  // details, documents, photos, payout details, approval. They cannot add a
+  // store (it comes from the shopkeeper app; the rule is in the database
+  // function of migration 20261208040000), take approval back, or reach
+  // orders, customers, payments, products or other admins. Every route they
+  // use also needs their live location to be fresh (adminAuth.middleware.ts).
+  // The database's own copy of this role (admin_role_has_permission) stays at
+  // store_entry.* on purpose: it keeps direct table access closed to them.
+  field_partner: [
+    'store_entry.*',
+    'field_location.report',
+    'store_verification.*',
+    'store_billing.edit',
+  ],
 };
 
 export function hasPermission(role: string, permission: string): boolean {

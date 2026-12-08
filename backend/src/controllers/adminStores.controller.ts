@@ -581,6 +581,107 @@ export async function notifyStoreApproved(req: Request, res: Response) {
   }
 }
 
+/** The documents a store must have approved before it can be approved: store_required_docs_approved() in the database. */
+const APPROVAL_REQUIRED_DOCS = ['aadhaar_front', 'aadhaar_back', 'pan_front', 'pan_back'];
+
+/**
+ * GET /api/admin/stores/:id/status
+ * Name, approval and online state of one store. The admin panel and KeepCheck
+ * read this straight from the database for most roles; a field partner has no
+ * database access to `stores`, so KeepCheck reads it here for them.
+ */
+export async function getStoreStatus(req: Request, res: Response) {
+  const where = 'adminStores.getStoreStatus';
+  try {
+    const { data: store, error } = await supabaseAdmin
+      .from('stores')
+      .select('id, name, is_approved, is_active, approved_at')
+      .eq('id', req.params.id)
+      .is('deleted_at', null)
+      .maybeSingle();
+    if (error) return sendError(res, where, 'Could not load the store', error, undefined, { success: false });
+    if (!store) return res.status(404).json({ success: false, error: 'That store no longer exists.' });
+    res.json({ success: true, store });
+  } catch (error) {
+    return sendError(res, where, 'Could not load the store', error, undefined, { success: false });
+  }
+}
+
+/**
+ * POST /api/admin/stores/:id/approval  { approved: boolean }
+ * Approve a store, or take its approval back. The same rule the database
+ * applies to the admin panel's own write: a store can be approved only once
+ * Aadhaar and PAN, both sides, are approved. A field partner approves stores
+ * as the last step of onboarding but cannot take an approval back: that
+ * takes a working store off the platform and stays with admins.
+ */
+export async function setStoreApproval(req: Request, res: Response) {
+  const where = 'adminStores.setStoreApproval';
+  try {
+    const storeId = req.params.id;
+    const approved = (req.body ?? {}).approved;
+    if (typeof approved !== 'boolean') {
+      return res.status(400).json({ success: false, error: 'approved must be true or false.' });
+    }
+    if (!approved && req.adminRole === 'field_partner') {
+      return res.status(403).json({ success: false, error: 'Only an admin can take a store\'s approval back.' });
+    }
+
+    const { data: store, error: readError } = await supabaseAdmin
+      .from('stores')
+      .select('id, is_approved')
+      .eq('id', storeId)
+      .is('deleted_at', null)
+      .maybeSingle();
+    if (readError) return sendError(res, where, 'Could not load the store', readError, undefined, { success: false });
+    if (!store) return res.status(404).json({ success: false, error: 'That store no longer exists.' });
+
+    const wasApproved = (store as { is_approved: boolean }).is_approved === true;
+    if (wasApproved === approved) {
+      return res.json({ success: true, is_approved: approved, changed: false });
+    }
+
+    if (approved) {
+      const { data: docs, error: docsError } = await supabaseAdmin
+        .from('store_verification_documents')
+        .select('doc_type, status')
+        .eq('store_id', storeId)
+        .in('doc_type', APPROVAL_REQUIRED_DOCS);
+      if (docsError) return sendError(res, where, 'Could not check the store documents', docsError, undefined, { success: false });
+      const ok = new Set(((docs ?? []) as { doc_type: string; status: string }[]).filter((d) => d.status === 'approved').map((d) => d.doc_type));
+      const missing = APPROVAL_REQUIRED_DOCS.filter((d) => !ok.has(d));
+      if (missing.length > 0) {
+        return res.status(409).json({
+          success: false,
+          error: 'Approve the Aadhaar and PAN, both sides, before approving the store.',
+          missing,
+        });
+      }
+    }
+
+    const patch = approved
+      ? { is_approved: true, approved_at: new Date().toISOString(), approved_by: req.adminId }
+      : { is_approved: false, approved_at: null, approved_by: null };
+    const { data: updated, error: writeError } = await supabaseAdmin
+      .from('stores')
+      .update(patch)
+      .eq('id', storeId)
+      .is('deleted_at', null)
+      .select('id');
+    if (writeError) return sendError(res, where, 'Could not save the approval', writeError, undefined, { success: false });
+    if (!updated || updated.length === 0) return res.status(404).json({ success: false, error: 'That store no longer exists.' });
+
+    await logAdminActivity(req, approved ? 'STORE_APPROVED' : 'STORE_APPROVAL_REVOKED', storeId, { by_role: req.adminRole ?? null });
+    if (approved) {
+      // Tells the shopkeeper's phone. The approval is already saved, so a failure here is not the caller's problem.
+      runInBackground('adminStores.setStoreApproval.notify', () => notificationService.notifyStoreApproved(storeId));
+    }
+    res.json({ success: true, is_approved: approved, changed: true });
+  } catch (error) {
+    return sendError(res, where, 'Could not save the approval', error, undefined, { success: false });
+  }
+}
+
 type UploadedFile = { buffer: Buffer; mimetype: string; size: number };
 
 /** Validates an uploaded document file; returns its extension, or the reason it is refused. */
