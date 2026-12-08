@@ -72,6 +72,7 @@ describe('PaymentService', () => {
       customer_id: 'customer-ctx-id',
       total_amount: 100,
       payment_status: 'pending',
+      payment_method: 'razorpay',
       status: 'pending_at_store',
       razorpay_payment_id: null,
       split_upi_amount: null

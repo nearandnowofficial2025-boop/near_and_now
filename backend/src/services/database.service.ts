@@ -107,13 +107,14 @@ export class DatabaseService {
     customer_id: string;
     total_amount: number;
     payment_status: string;
+    payment_method: string | null;
     status: string;
     razorpay_payment_id: string | null;
     split_upi_amount: number | null;
   } | null> {
     const { data, error } = await supabaseAdmin
       .from('customer_orders')
-      .select('id, customer_id, total_amount, payment_status, status, razorpay_payment_id, notes')
+      .select('id, customer_id, total_amount, payment_status, payment_method, status, razorpay_payment_id, notes')
       .eq('id', orderId)
       .maybeSingle();
     if (error) throw error;
@@ -122,6 +123,7 @@ export class DatabaseService {
       customer_id: string;
       total_amount: number;
       payment_status: string;
+      payment_method: string | null;
       status: string;
       razorpay_payment_id: string | null;
       notes: string | null;

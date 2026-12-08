@@ -544,6 +544,66 @@ export class PaymentService {
   }
 
   // Issue a Razorpay refund
+  /**
+   * True when the order is already settled by something other than this Razorpay payment: the wallet
+   * (pay_order_with_wallet leaves razorpay_payment_id as it was) or another payment attempt. Such a payment
+   * must never be kept as well (B18, docs/bug-register-2026-12.md).
+   */
+  isPaidByAnotherPayment(
+    order: { payment_status?: string | null; payment_method?: string | null; razorpay_payment_id?: string | null },
+    paymentId: string
+  ): boolean {
+    const settled = ['paid', 'partially_refunded', 'refunded'].includes(String(order.payment_status || ''));
+    if (!settled) return false;
+    return String(order.payment_method || '').toLowerCase() === 'wallet' || order.razorpay_payment_id !== paymentId;
+  }
+
+  /**
+   * A Razorpay payment for an order that was already paid another way (B18). A pending order offers both
+   * "pay online" and "pay with wallet"; a customer whose online payment had not confirmed yet could pay with
+   * the wallet too, and the online one was then captured and kept, with nothing refunded and nobody told.
+   * Now: an authorized payment is never captured (Razorpay returns it to the customer on its own), a captured
+   * one is refunded in full, and admins get a notification either way (refund_required when the refund failed,
+   * so the existing resolve flow can finish it).
+   */
+  async returnDuplicatePayment(p: { orderId: string; paymentId: string; payment: any; source: 'verify' | 'webhook' }): Promise<void> {
+    const status = String(p.payment?.status || '').toLowerCase();
+    const amount = Math.round(Number(p.payment?.amount || 0)) / 100;
+    let refunded = false;
+    let refundError: string | null = null;
+    if (status === 'captured' && amount > 0) {
+      try {
+        await this.processRefund({ paymentId: p.paymentId, amount, reason: 'Duplicate payment: the order was already paid' });
+        refunded = true;
+      } catch (err) {
+        refundError = err instanceof Error ? err.message : String(err);
+      }
+    }
+    console.error('CRITICAL [PAYMENT] payment for an order that was already paid another way', {
+      orderId: p.orderId, paymentId: p.paymentId, status, amount, refunded, refundError, source: p.source,
+    });
+    const needsAdmin = status === 'captured' && !refunded;
+    const { error } = await supabaseAdmin.from('admin_notifications').insert({
+      type: needsAdmin ? 'refund_required' : 'duplicate_payment',
+      title: needsAdmin ? 'Duplicate payment to refund' : 'Duplicate payment returned',
+      message: needsAdmin
+        ? `Order ${p.orderId} was already paid, and payment ${p.paymentId} (₹${amount.toFixed(2)}) was captured too. The automatic refund failed (${refundError}). Refund it.`
+        : `Order ${p.orderId} was already paid; payment ${p.paymentId} (₹${amount.toFixed(2)}) was ${refunded ? 'refunded in full' : 'not captured, so Razorpay returns it'}.`,
+      data: {
+        order_id: p.orderId,
+        item_ids: [],
+        items: [],
+        refund_amount: amount,
+        payment_id: p.paymentId,
+        refund_method: 'razorpay',
+        refund_eligible: needsAdmin,
+        resolved: !needsAdmin,
+        reason: 'duplicate_payment',
+      },
+    });
+    if (error) console.error('[PAYMENT] could not write the duplicate-payment notification:', error, { orderId: p.orderId });
+  }
+
   async processRefund(data: {
     paymentId: string;
     amount?: number;   // in ₹; if omitted, full refund
@@ -710,8 +770,13 @@ export class PaymentService {
         if (!orderCtx) {
           throw new Error('Order not found');
         }
-        if (orderCtx.payment_status === 'paid') {
-          console.log('[WEBHOOK] Idempotent skip: order already paid', { eventId, paymentId: payment.id, internalOrderId });
+        if (['paid', 'partially_refunded', 'refunded'].includes(orderCtx.payment_status)) {
+          if (this.isPaidByAnotherPayment(orderCtx, payment.id)) {
+            // Captured for an order the wallet or another payment already settled: refund it (B18).
+            await this.returnDuplicatePayment({ orderId: internalOrderId, paymentId: payment.id, payment, source: 'webhook' });
+          } else {
+            console.log('[WEBHOOK] Idempotent skip: order already paid', { eventId, paymentId: payment.id, internalOrderId });
+          }
           return;
         }
         // For split payments the Razorpay order/payment only ever covers the

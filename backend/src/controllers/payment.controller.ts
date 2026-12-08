@@ -145,6 +145,16 @@ export class PaymentController {
       // Only now, after every read-only check above passed, actually capture
       // the money — explicitly, so dashboard amount/transactions reflect
       // successful payments.
+      // Already paid another way (the wallet, or another attempt): never capture or keep this one too (B18).
+      if (paymentService.isPaidByAnotherPayment(orderCtx, paymentId)) {
+        await paymentService.returnDuplicatePayment({ orderId: internalOrderId, paymentId, payment: prelimPayment, source: 'verify' });
+        return res.status(409).json({
+          success: false,
+          code: 'ALREADY_PAID',
+          error: 'This order was already paid. This payment will be returned to you.',
+        });
+      }
+
       const captureResult = await paymentService.ensurePaymentCaptured(paymentId, prelimPayment);
       if (captureResult.status !== 'captured') {
         console.warn('[PAYMENT] Capture did not result in captured status', {
