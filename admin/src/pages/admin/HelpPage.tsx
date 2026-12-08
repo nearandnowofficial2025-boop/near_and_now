@@ -172,7 +172,7 @@ const faqs: Faq[] = [
   {
     section: 'Admin & security',
     q: 'How do I create admin accounts?',
-    a: 'Super admins can go to Admin users → Create admin. Set the email, password and role (super_admin, admin, manager, viewer or field_partner). A field partner works in the KeepCheck app only and cannot sign in here. Deleting or changing another super admin needs that account's own password. Permissions are not picked by hand: each role comes with a default permission set, shown on the form before you save, and super_admin always holds every permission.',
+    a: 'Super admins can go to Admin users → Create admin. Set the email, password and role (super_admin, admin, manager, viewer or field_partner). A field partner works in the KeepCheck app only and cannot sign in here. Deleting or changing another super admin needs the password of that account. Permissions are not picked by hand: each role comes with a default permission set, shown on the form before you save, and super_admin always holds every permission.',
     to: '/admins/create',
     linkLabel: 'Create an admin',
   },
