@@ -9,10 +9,10 @@ import {
 } from '../services/database.service.js';
 import { supabaseAdmin } from '../config/database.js';
 import { notificationService } from '../services/notification.service.js';
-import { payRiderForDeliveredOrder } from './deliveryPartner.controller.js';
+import { settleDeliveredOrder } from './deliveryPartner.controller.js';
 import { broadcastToNearbyDrivers } from './shopkeeper.controller.js';
 import { resolveOrderLine, type OrderLineMaster } from '../utils/quantity.js';
-import { sendError } from '../utils/httpError.js';
+import { AppError, sendError } from '../utils/httpError.js';
 import { runInBackground } from '../utils/background.js';
 import { gstinRejectionMessage, verifyGstin } from '../services/gstVerification.service.js';
 import { haversineKm } from '../utils/geo.js';
@@ -137,7 +137,8 @@ export class OrdersController {
       if (msg === CHECKOUT_PRICE_MISMATCH_MESSAGE || msg === CHECKOUT_UPDATE_APP_MESSAGE) {
         return res.status(409).json({ error: msg, code: 'PRICE_CHANGED' });
       }
-      const status =
+      // A refusal that carries its own 4xx (coupon refusals, B19) keeps it: apps replace any 5xx with generic text.
+      const status = error instanceof AppError && error.status < 500 ? error.status :
         msg.includes('not available') ||
         msg.includes('No store') ||
         msg.includes('verify delivery') ||
@@ -555,6 +556,15 @@ export class OrdersController {
         notes: notes ?? `Status manually set to ${status} by admin`,
       });
 
+      // Delivered by hand (e.g. the rider's app failed): the same settlement as the rider's own "delivered":
+      // the rider's pay (idempotent, skipped when a payout exists), the doorstep cash for a COD order (this path
+      // used to skip it, so the rider's cash ledger missed it) and the invoice (B20).
+      if (status === 'order_delivered') {
+        runInBackground('[updateOrderStatus] settle delivered order', () =>
+          settleDeliveredOrder(orderId, (existing as { assigned_driver_id?: string | null }).assigned_driver_id ?? null)
+        );
+      }
+
       const notificationType = mapOrderStatusToNotificationType(status);
       if (notificationType) {
         runInBackground('[updateOrderStatus] customer push notification', () =>
@@ -562,18 +572,6 @@ export class OrdersController {
         );
       }
 
-      // Admin manually setting this order to delivered bypasses the rider's own
-      // markDelivered action (deliveryPartner.controller.ts) — which is the only
-      // other place that creates the delivery_partners_payouts row. Without this,
-      // an admin correcting a stuck order would silently leave the assigned
-      // rider unpaid for real work. Idempotent (payRiderForDeliveredOrder skips
-      // if a payout already exists), so this is safe even if the rider's own
-      // markDelivered already ran for this order.
-      if (status === 'order_delivered' && data.assigned_driver_id) {
-        runInBackground(`[updateOrderStatus] rider payout for ${orderId}`, () =>
-          payRiderForDeliveredOrder(orderId, data.assigned_driver_id, data.customer_id, data.tip_amount)
-        );
-      }
 
       res.json({ success: true, order: data });
     } catch (error) {

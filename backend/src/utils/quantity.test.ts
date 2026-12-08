@@ -50,6 +50,12 @@ describe('by the piece', () => {
 });
 
 describe('resolveOrderLine', () => {
+  it('refuses an item whose catalogue price is missing, zero or negative instead of selling it free (B22)', () => {
+    for (const discounted_price of [0, -5, null, 'abc']) {
+      expect(() => resolveOrderLine({ ...chips, discounted_price }, { quantity: 1 }, 'Chips')).toThrow('"Chips" is not available right now.');
+      expect(() => resolveOrderLine({ ...apple, discounted_price }, { quantity: 2, sell_by: 'piece' }, 'Apple')).toThrow('not available');
+    }
+  });
   it('weight and unit lines price exactly as before', () => {
     expect(resolveOrderLine(onion, { quantity: 0.35 }, 'Onion')).toEqual({ unitPrice: 43, quantity: 0.35 });
     expect(resolveOrderLine(chips, { quantity: 2 }, 'Chips')).toEqual({ unitPrice: 20, quantity: 2 });
