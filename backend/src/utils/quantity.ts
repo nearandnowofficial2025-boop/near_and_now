@@ -96,6 +96,10 @@ export function resolveOrderLine(
   line: { quantity?: unknown; sell_by?: unknown },
   productLabel: string
 ): { unitPrice: number; quantity: number; unit?: string } {
+  // A missing, zero or negative catalogue price used to become Rs 0 here, selling the item free (B22).
+  if (catalogUnitPrice(master.discounted_price) <= 0) {
+    throw new Error(`"${productLabel}" is not available right now.`);
+  }
   if (line.sell_by === 'piece') {
     const pieceWeightG = Number(master.piece_weight_g);
     if (!master.is_loose || !Number.isFinite(pieceWeightG) || pieceWeightG <= 0) {
