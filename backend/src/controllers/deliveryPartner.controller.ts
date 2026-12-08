@@ -324,6 +324,34 @@ async function loadRiderCodOrder(
  * (no QR/cash step) get their cash recorded. Never throws — markDelivered
  * has already succeeded by the time this runs.
  */
+/**
+ * What a delivered order settles: the rider's pay and any doorstep cash (when a rider had the order), and the
+ * tax invoice, now that every store has handed its part over (B6: it used to be attempted at payment, before any
+ * store accepted). The rider's "delivered" and an admin's manual "delivered" both run it; the admin path used to
+ * skip it, so a rider whose delivery an admin completed was never paid (B20, docs/bug-register-2026-12.md).
+ * Never throws. A missed invoice is still written the first time anyone opens it.
+ */
+export async function settleDeliveredOrder(orderId: string, riderId: string | null): Promise<void> {
+  try {
+    if (riderId) {
+      const { data: order } = await supabaseAdmin
+        .from('customer_orders')
+        .select('id, customer_id, order_code, tip_amount, total_amount, payment_method, notes')
+        .eq('id', orderId)
+        .maybeSingle();
+      if (order) {
+        await payRiderForDeliveredOrder(orderId, riderId, order.customer_id, order.tip_amount);
+        await recordCashIfUncollected(order as any, riderId);
+      }
+    }
+  } catch (err) {
+    console.error('settleDeliveredOrder: rider pay / cash record failed:', err, { orderId, riderId });
+  }
+  runInBackground(`[INVOICE] generate on delivery ${orderId}`, () =>
+    import('../services/invoice.service.js').then(({ invoiceService }) => invoiceService.generateForOrder(orderId))
+  );
+}
+
 async function recordCashIfUncollected(order: CodOrder, riderId: string): Promise<void> {
   if (!codCollectionEnabled()) return;
   try {
@@ -1363,24 +1391,9 @@ export class DeliveryPartnerController {
 
       // Notify customer (best-effort)
       try {
-        const { data: order } = await supabaseAdmin
-          .from('customer_orders')
-          .select('id, customer_id, order_code, tip_amount, total_amount, payment_method, notes')
-          .eq('id', orderId)
-          .single();
-        if (order) {
-          await notificationService.sendOrderNotification(orderId, 'order_delivered');
-          await payRiderForDeliveredOrder(orderId, riderId, order.customer_id, order.tip_amount);
-          await recordCashIfUncollected(order as any, riderId);
-        }
+        await notificationService.sendOrderNotification(orderId, 'order_delivered');
       } catch { /* non-critical */ }
-
-      // The tax invoice, now that every store has handed its part over and the contents are final.
-      // It used to be attempted at payment, before any store had accepted, and always failed there (B6).
-      // A miss here is still written the first time anyone opens the invoice.
-      runInBackground(`[INVOICE] generate on delivery ${orderId}`, () =>
-        import('../services/invoice.service.js').then(({ invoiceService }) => invoiceService.generateForOrder(orderId))
-      );
+      await settleDeliveredOrder(orderId, riderId);
 
       res.json({ success: true });
     } catch (err) {
