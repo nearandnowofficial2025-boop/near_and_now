@@ -40,6 +40,9 @@ import {
   TableSkeletonRows,
   EmptyState,
   useConfirm,
+  Modal,
+  FormField,
+  Input,
 } from '../../components/ui';
 import { useToast } from '../../context/ToastContext';
 import { formatDate } from '../../utils/format';
@@ -65,6 +68,10 @@ const AdminManagementPage = () => {
   const [error, setError] = useState<string | null>(null);
   const [searchTerm, setSearchTerm] = useState('');
   const [deleteLoading, setDeleteLoading] = useState<string | null>(null);
+  // Deleting another super admin: the dialog that asks for THAT account's password.
+  const [guarded, setGuarded] = useState<Admin | null>(null);
+  const [guardPassword, setGuardPassword] = useState('');
+  const [guardError, setGuardError] = useState<string | null>(null);
 
   // Monotonic request id so a slow earlier getAdmins() response can never
   // overwrite a newer one (the Refresh button is also disabled mid-fetch).
@@ -139,6 +146,15 @@ const AdminManagementPage = () => {
     // One delete at a time: ignore clicks while a previous one is in flight.
     if (deleteLoading) return;
 
+    // Another super admin: needs that account's own password (the backend
+    // refuses without it). Asked for in its own dialog.
+    if (admin.role === 'super_admin') {
+      setGuardPassword('');
+      setGuardError(null);
+      setGuarded(admin);
+      return;
+    }
+
     const confirmed = await confirm({
       title: 'Delete admin?',
       message: (
@@ -157,17 +173,48 @@ const AdminManagementPage = () => {
       setError(null);
       // deleteAdmin() resolves `false` on HTTP errors instead of throwing,
       // so both the false branch and the catch below are required.
-      const deleted = await deleteAdmin(admin.id);
+      const result = await deleteAdmin(admin.id);
 
-      if (deleted) {
+      if (result.ok) {
         setAdmins(prev => prev.filter(a => a.id !== admin.id));
         showToast(`"${admin.full_name}" has been deleted.`, 'success');
       } else {
-        showToast('Failed to delete admin. Please try again.', 'error');
+        showToast(result.error || 'Failed to delete admin. Please try again.', 'error');
       }
     } catch (err) {
       showToast('An error occurred while deleting the admin.', 'error');
       console.error('Error deleting admin:', err);
+    } finally {
+      setDeleteLoading(null);
+    }
+  };
+
+  const closeGuard = () => {
+    if (deleteLoading) return;
+    setGuarded(null);
+    setGuardPassword('');
+    setGuardError(null);
+  };
+
+  const handleGuardedDelete = async () => {
+    const admin = guarded;
+    if (!admin || deleteLoading) return;
+    if (!guardPassword) {
+      setGuardError("Enter this account's password.");
+      return;
+    }
+    try {
+      setDeleteLoading(admin.id);
+      setGuardError(null);
+      const result = await deleteAdmin(admin.id, guardPassword);
+      if (result.ok) {
+        setAdmins(prev => prev.filter(a => a.id !== admin.id));
+        showToast(`"${admin.full_name}" has been deleted.`, 'success');
+        setGuarded(null);
+        setGuardPassword('');
+      } else {
+        setGuardError(result.error || 'Failed to delete admin. Please try again.');
+      }
     } finally {
       setDeleteLoading(null);
     }
@@ -402,6 +449,46 @@ const AdminManagementPage = () => {
           </TableContainer>
         </CardBody>
       </Card>
+
+      <Modal
+        open={!!guarded}
+        onClose={closeGuard}
+        size="sm"
+        title="Delete a super admin?"
+        description={guarded ? `${guarded.full_name} (${guarded.email}) will lose access immediately. This cannot be undone.` : undefined}
+        footer={
+          <>
+            <Button variant="secondary" onClick={closeGuard} disabled={!!deleteLoading}>Cancel</Button>
+            <Button variant="danger" onClick={() => void handleGuardedDelete()} loading={!!deleteLoading} disabled={!guardPassword}>
+              Delete super admin
+            </Button>
+          </>
+        }
+      >
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void handleGuardedDelete();
+          }}
+        >
+          <FormField
+            label="This account's password"
+            htmlFor="guard-password"
+            hint="A super admin can only be deleted with their own password, not yours."
+            error={guardError ?? undefined}
+          >
+            <Input
+              id="guard-password"
+              type="password"
+              autoComplete="off"
+              value={guardPassword}
+              onChange={(e) => setGuardPassword(e.target.value)}
+              invalid={!!guardError}
+              disabled={!!deleteLoading}
+            />
+          </FormField>
+        </form>
+      </Modal>
     </div>
   );
 };

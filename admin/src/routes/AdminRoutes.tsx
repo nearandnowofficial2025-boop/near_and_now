@@ -43,6 +43,7 @@ const RiderPayoutsPage = lazy(() => import('../pages/admin/RiderPayoutsPage'));
 const StorePayoutsPage = lazy(() => import('../pages/admin/StorePayoutsPage'));
 const LoosePricesPage = lazy(() => import('../pages/admin/LoosePricesPage'));
 const ClusterPage = lazy(() => import('../pages/admin/ClusterPage'));
+const FieldTeamPage = lazy(() => import('../pages/admin/FieldTeamPage'));
 const StoreDetailPage = lazy(() => import('../pages/admin/StoreDetailPage'));
 const SecurityLogPage = lazy(() => import('../pages/admin/SecurityLogPage'));
 
@@ -155,6 +156,7 @@ const AdminRoutes = () => {
         <Route path="/store-payouts" element={<StorePayoutsPage />} />
         <Route path="/loose-prices" element={<LoosePricesPage />} />
         <Route path="/cluster" element={<ClusterPage />} />
+        <Route path="/field-team" element={<FieldTeamPage />} />
         <Route path="/security-log" element={<SecurityLogPage />} />
         {/* Unmatched path (typo, stale bookmark, removed route) — previously
             rendered nothing at all, not even the AdminLayout shell. Redirect

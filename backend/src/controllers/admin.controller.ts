@@ -4,6 +4,7 @@ import crypto from 'crypto';
 import bcrypt from 'bcryptjs';
 import { supabaseAdmin } from '../config/database.js';
 import { sendError } from '../utils/httpError.js';
+import { ADMIN_ROLES } from '../utils/adminPermissions.js';
 
 /**
  * Same strength rules already defined (but only ever enforced client-side,
@@ -27,6 +28,49 @@ function currentAdminToken(req: Request): string | undefined {
     (req.headers['x-admin-token'] as string | undefined)?.trim() ||
     (req.headers.authorization?.startsWith('Bearer ') ? req.headers.authorization.slice(7).trim() : undefined)
   );
+}
+
+/**
+ * The check before one super admin deletes or changes another super admin's
+ * account: the password of THAT account must be given and be right. Returns
+ * null when the action may go ahead (the target is not a super admin, or the
+ * password matched), else the refusal to send. A wrong password is written to
+ * the security log.
+ */
+async function superAdminGuard(
+  req: Request,
+  targetId: string,
+  accountPassword: unknown,
+  action: 'delete' | 'change'
+): Promise<{ status: number; error: string } | null> {
+  const { data: target, error } = await supabaseAdmin
+    .from('admins')
+    .select('email, role, password_hash')
+    .eq('id', targetId)
+    .maybeSingle();
+  if (error) return { status: 500, error: 'Could not check that admin account.' };
+  if (!target) return { status: 404, error: 'That admin account no longer exists.' };
+  if ((target as any).role !== 'super_admin') return null;
+
+  const verb = action === 'delete' ? 'delete' : 'change';
+  if (typeof accountPassword !== 'string' || accountPassword === '') {
+    return { status: 403, error: `This is a super admin account. To ${verb} it, enter that account's own password.` };
+  }
+  const ok = await bcrypt.compare(accountPassword, (target as any).password_hash);
+  if (ok) return null;
+
+  try {
+    await supabaseAdmin.from('security_events').insert({
+      event_type: 'SUPER_ADMIN_GUARD_FAILED',
+      severity: 'high',
+      description: `Wrong account password given to ${verb} super admin ${(target as any).email}`,
+      admin_id: req.adminId,
+      user_agent: (req.headers['user-agent'] as string | undefined) ?? null,
+    });
+  } catch (err) {
+    console.error('superAdminGuard: failed to record security event (non-blocking)', err);
+  }
+  return { status: 403, error: "That is not this account's password." };
 }
 
 export class AdminController {
@@ -174,6 +218,15 @@ export class AdminController {
   // success, so a failure here never blocks logging out.
   async logout(req: Request, res: Response) {
     try {
+      // End this session on the server. The panel also deletes the row itself,
+      // but KeepCheck only calls this route, and its token used to stay valid
+      // until it expired.
+      const token = currentAdminToken(req);
+      if (token) {
+        await supabaseAdmin.from('admin_sessions')
+          .update({ logged_out_at: new Date().toISOString() })
+          .eq('session_token', token).is('logged_out_at', null);
+      }
       const { data: admin } = await supabaseAdmin.from('admins').select('email').eq('id', req.adminId).maybeSingle();
       await supabaseAdmin.from('audit_logs').insert({
         admin_id: req.adminId,
@@ -225,8 +278,7 @@ export class AdminController {
         permissions?: string[];
       };
 
-      const validRoles = ['super_admin', 'admin', 'manager', 'viewer'];
-      if (!email || !password || !full_name || !role || !validRoles.includes(role)) {
+      if (!email || !password || !full_name || !role || !(ADMIN_ROLES as string[]).includes(role)) {
         return res.status(400).json({ error: 'email, password, full_name, and a valid role are required' });
       }
       const strengthError = passwordStrengthError(password);
@@ -274,8 +326,9 @@ export class AdminController {
       const { id } = req.params;
       const {
         email, password, oldPassword, full_name, role, permissions, status,
-        notification_preferences, display_preferences
+        notification_preferences, display_preferences, account_password
       } = req.body as {
+        account_password?: string;
         email?: string;
         password?: string;
         oldPassword?: string;
@@ -304,6 +357,19 @@ export class AdminController {
 
       if (!onlyChangingOwnSelfServiceFields && (caller as any).role !== 'super_admin') {
         return res.status(403).json({ error: 'Only super admins can edit other admin accounts, or change role/permissions/status.' });
+      }
+
+      if (role !== undefined && !(ADMIN_ROLES as string[]).includes(role)) {
+        return res.status(400).json({ error: 'That role does not exist.' });
+      }
+
+      // Another super admin's account: changing its role, status, password or
+      // email needs that account's own password. Without this the delete rule
+      // below could be walked around (demote, then delete; or reset the
+      // password, then use it).
+      if (id !== req.adminId && (role !== undefined || status !== undefined || password !== undefined || email !== undefined)) {
+        const refusal = await superAdminGuard(req, id, account_password, 'change');
+        if (refusal) return res.status(refusal.status).json({ error: refusal.error, account_password_required: true });
       }
 
       // deleteAdmin already blocks self-delete; this closes the equivalent
@@ -416,6 +482,11 @@ export class AdminController {
       if (id === req.adminId) {
         return res.status(400).json({ error: 'You cannot delete your own admin account.' });
       }
+
+      // A super admin cannot delete another super admin on their own say-so:
+      // it takes the password of the account being deleted.
+      const refusal = await superAdminGuard(req, id, (req.body as { account_password?: string } | undefined)?.account_password, 'delete');
+      if (refusal) return res.status(refusal.status).json({ error: refusal.error, account_password_required: true });
 
       const { error } = await supabaseAdmin.from('admins').delete().eq('id', id);
       if (error) throw error;

@@ -1,4 +1,7 @@
-export type AdminRole = 'super_admin' | 'admin' | 'manager' | 'viewer';
+export type AdminRole = 'super_admin' | 'admin' | 'manager' | 'viewer' | 'field_partner';
+
+/** Every role an admin account can have. */
+export const ADMIN_ROLES: AdminRole[] = ['super_admin', 'admin', 'manager', 'viewer', 'field_partner'];
 
 /**
  * Mirrors admin/src/services/adminAuthService.ts's ROLE_PERMISSIONS — keep both
@@ -77,6 +80,11 @@ export const ROLE_PERMISSIONS: Record<AdminRole, string[]> = {
     'support_messages.view',
     'reviews.view',
   ],
+  // Marketing partners who go shop to shop with the KeepCheck app. They key in
+  // store details (their own entries only: the rule is in the database
+  // functions of migration 20261208030000) and report where they are. No
+  // other permission, so every requirePermission route refuses them.
+  field_partner: ['store_entry.*', 'field_location.report'],
 };
 
 export function hasPermission(role: string, permission: string): boolean {

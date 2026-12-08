@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Save, Shield, ShieldCheck, ShieldAlert, ShieldOff, Eye, EyeOff } from 'lucide-react';
+import { Save, Shield, ShieldCheck, ShieldAlert, ShieldOff, Eye, EyeOff, MapPin } from 'lucide-react';
 import {
   createAdmin,
   type Admin,
@@ -42,7 +42,8 @@ const ROLES: Array<{ value: Admin['role']; icon: React.ComponentType<{ className
   { value: 'super_admin', icon: ShieldCheck },
   { value: 'admin', icon: Shield },
   { value: 'manager', icon: ShieldAlert },
-  { value: 'viewer', icon: Eye }
+  { value: 'viewer', icon: Eye },
+  { value: 'field_partner', icon: MapPin }
 ];
 
 // super_admin's permission list is the single wildcard '*', which used to

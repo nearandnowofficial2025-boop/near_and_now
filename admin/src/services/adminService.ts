@@ -1763,6 +1763,35 @@ async function adminApiFetch<T>(path: string, options: RequestInit = {}): Promis
   return data as T;
 }
 
+/** One field partner and where KeepCheck last saw them (null position = never reported). */
+export interface FieldPartnerLocation {
+  id: string;
+  name: string;
+  email: string;
+  status: string;
+  last_login_at: string | null;
+  latitude: number | null;
+  longitude: number | null;
+  accuracy_m: number | null;
+  recorded_at: string | null;
+  received_at: string | null;
+  /** A position reached the server inside the window the database enforces. */
+  live: boolean;
+}
+
+export interface FieldLocations {
+  now: string;
+  fresh_minutes: number;
+  partners: FieldPartnerLocation[];
+  /** True before migration 20261208030000 is run: the role does not exist yet. */
+  setup_needed?: boolean;
+}
+
+/** Every field partner's latest position. Super admins only (the backend refuses anyone else). */
+export async function getFieldLocations(): Promise<FieldLocations> {
+  return adminApiFetch<FieldLocations>('/api/admin/field/locations');
+}
+
 export async function getStoreProducts(storeId: string): Promise<StoreProductRow[]> {
   const data = await adminApiFetch<{ products: StoreProductRow[] }>(`/api/admin/stores/${storeId}/products`);
   return data.products;

@@ -4,7 +4,7 @@ import { z } from 'zod';
  * Admin validation schemas
  */
 
-export const AdminRoleSchema = z.enum(['super_admin', 'admin', 'manager', 'viewer']);
+export const AdminRoleSchema = z.enum(['super_admin', 'admin', 'manager', 'viewer', 'field_partner']);
 
 export const AdminStatusSchema = z.enum(['active', 'inactive', 'suspended']);
 

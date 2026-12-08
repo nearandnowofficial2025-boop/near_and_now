@@ -7,7 +7,7 @@ export interface Admin {
   id: string;
   email: string;
   full_name: string;
-  role: 'super_admin' | 'admin' | 'manager' | 'viewer';
+  role: 'super_admin' | 'admin' | 'manager' | 'viewer' | 'field_partner';
   permissions: string[];
   created_by?: string;
   status: 'active' | 'inactive' | 'suspended';
@@ -39,6 +39,11 @@ export interface UpdateAdminData {
   status?: Admin['status'];
   notification_preferences?: Record<string, boolean>;
   display_preferences?: Record<string, unknown>;
+  /**
+   * The password of the account being changed. The backend asks for it when
+   * one super admin changes another super admin's role, status, password or email.
+   */
+  account_password?: string;
 }
 
 export interface AuthenticatedAdmin {
@@ -115,7 +120,10 @@ const ROLE_PERMISSIONS: Record<Admin['role'], string[]> = {
     'activity_log.view',
     'support_messages.view',
     'reviews.view'
-  ]
+  ],
+  // Field partners work in the KeepCheck app only (store details they key in
+  // themselves). Nothing in this panel is open to them; signing in here is refused.
+  field_partner: ['store_entry.*', 'field_location.report']
 };
 
 // Authenticate admin — verification + session issuance happen server-side
@@ -170,6 +178,13 @@ export async function authenticateAdmin(email: string, password: string, totpCod
   }
 
   const { admin, token } = (await response.json()) as { admin: Admin; token: string };
+
+  // Field partners have no access to anything in this panel (the database
+  // refuses them too). End the session just made and say where to go.
+  if (admin.role === 'field_partner') {
+    await fetch(apiUrl('/api/admin/logout'), { method: 'POST', headers: { Authorization: `Bearer ${token}` } }).catch(() => undefined);
+    throw new Error('Field partner accounts work in the KeepCheck app only. Sign in there.');
+  }
 
   // LOGIN audit_logs row is now written server-side inside the same
   // /api/admin/login call above (same reason as the failed-login case).
@@ -297,31 +312,39 @@ export async function updateAdmin(id: string, updates: UpdateAdminData): Promise
   }
 }
 
+export interface DeleteAdminResult {
+  ok: boolean;
+  /** The server's reason when it refused. */
+  error?: string;
+  /** True when the refusal is about the deleted account's own password (missing or wrong). */
+  passwordRequired?: boolean;
+}
+
 // Delete admin — routed through the backend, same reasoning as updateAdmin
 // above. Server-side enforces super_admin only, and blocks self-deletion.
-export async function deleteAdmin(id: string): Promise<boolean> {
+// Deleting another super admin needs that account's own password
+// (`accountPassword`); the backend refuses without it.
+export async function deleteAdmin(id: string, accountPassword?: string): Promise<DeleteAdminResult> {
   try {
-    console.log('🗑️ Deleting admin:', id);
-
     const token = getAdminToken() || '';
     const res = await fetch(apiUrl(`/api/admin/${id}`), {
       method: 'DELETE',
       headers: {
+        'Content-Type': 'application/json',
         ...(token ? { Authorization: `Bearer ${token}` } : {})
-      }
+      },
+      body: JSON.stringify(accountPassword ? { account_password: accountPassword } : {})
     });
 
     const json = await res.json().catch(() => ({}));
     if (!res.ok) {
       console.error('❌ Error deleting admin:', json?.error);
-      return false;
+      return { ok: false, error: json?.error, passwordRequired: json?.account_password_required === true };
     }
-
-    console.log('✅ Admin deleted successfully');
-    return true;
+    return { ok: true };
   } catch (error) {
     console.error('❌ Error in deleteAdmin:', error);
-    return false;
+    return { ok: false };
   }
 }
 
@@ -368,7 +391,8 @@ export function getRoleDisplayName(role: Admin['role']): string {
     super_admin: 'Super Admin',
     admin: 'Admin',
     manager: 'Manager',
-    viewer: 'Viewer'
+    viewer: 'Viewer',
+    field_partner: 'Field Partner'
   };
   return roleNames[role];
 }
@@ -379,7 +403,8 @@ export function getRoleDescription(role: Admin['role']): string {
     super_admin: 'Full access to all features including admin management',
     admin: 'Can manage products, orders, categories, and customers',
     manager: 'Can view and update orders, limited product access',
-    viewer: 'Read-only access to dashboard and reports'
+    viewer: 'Read-only access to dashboard and reports',
+    field_partner: 'KeepCheck app only: adds store details shop to shop, with live location on. No access to this panel.'
   };
   return descriptions[role];
 }

@@ -192,6 +192,7 @@ const ROLE: StatusTable = {
   admin: { label: 'Admin', tone: 'info' },
   manager: { label: 'Manager', tone: 'success' },
   viewer: { label: 'Viewer', tone: 'neutral' },
+  field_partner: { label: 'Field partner', tone: 'warning' },
   // Support-message sender roles
   customer: { label: 'Customer', tone: 'neutral' },
   shopkeeper: { label: 'Shopkeeper', tone: 'brand' },

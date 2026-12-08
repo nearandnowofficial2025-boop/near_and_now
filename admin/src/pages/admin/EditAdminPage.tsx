@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
-import { Eye, Lock, Mail, Save, Shield, ShieldAlert, ShieldCheck, User } from 'lucide-react';
+import { Eye, Lock, Mail, Save, Shield, ShieldAlert, ShieldCheck, User, MapPin } from 'lucide-react';
 import {
   Alert,
   Badge,
@@ -40,6 +40,7 @@ const ROLES: Array<{ value: Admin['role']; icon: typeof Shield }> = [
   { value: 'admin', icon: Shield },
   { value: 'manager', icon: ShieldAlert },
   { value: 'viewer', icon: Eye },
+  { value: 'field_partner', icon: MapPin }
 ];
 
 const STATUSES: Admin['status'][] = ['active', 'inactive', 'suspended'];
@@ -79,6 +80,11 @@ const EditAdminPage = () => {
   // controls were fully interactive and the user only learnt on submit, so
   // the role/status pickers are locked and the password fields hidden here.
   const isSelf = !!currentAdmin && currentAdmin.id === id;
+
+  // One super admin changing another: the backend refuses a change of role,
+  // status, password or email without the password of the account being changed.
+  const [accountPassword, setAccountPassword] = useState('');
+  const needsAccountPassword = !isSelf && admin?.role === 'super_admin';
 
   useEffect(() => {
     // Unauthorised users never see the form; do not fire the fetch for them.
@@ -228,6 +234,16 @@ const EditAdminPage = () => {
       // Only included when set so "leave blank to keep current" keeps working.
       if (!isSelf && formData.password) {
         updates.password = formData.password;
+      }
+
+      // Another super admin's account: the backend wants that account's own password.
+      if (needsAccountPassword) {
+        if (!accountPassword) {
+          setError("Enter this account's password to change a super admin.");
+          setSaving(false);
+          return;
+        }
+        updates.account_password = accountPassword;
       }
 
       await updateAdmin(id, updates);
@@ -408,6 +424,29 @@ const EditAdminPage = () => {
             )}
           </CardBody>
         </Card>
+
+        {needsAccountPassword ? (
+          <Card>
+            <CardHeader
+              title="This account's password"
+              description="This is another super admin. Changes to it are saved only with that account's own password, not yours."
+            />
+            <CardBody>
+              <FormField label="Account password" htmlFor="admin-account-password" required>
+                <Input
+                  id="admin-account-password"
+                  name="accountPassword"
+                  type="password"
+                  autoComplete="off"
+                  value={accountPassword}
+                  onChange={(e) => setAccountPassword(e.target.value)}
+                  leftIcon={<Lock aria-hidden="true" />}
+                  disabled={saving}
+                />
+              </FormField>
+            </CardBody>
+          </Card>
+        ) : null}
 
         {/* Role and status */}
         <Card>
