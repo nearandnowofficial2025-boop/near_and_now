@@ -3,6 +3,7 @@ import { supabaseAdmin } from '../config/database.js';
 import { databaseService } from './database.service.js';
 import { fetchJsonWithTimeout, UPSTREAM_TIMEOUTS_MS } from '../utils/fetchWithTimeout.js';
 import { razorpayEnv, razorpayEnvName, razorpayKeys } from '../config/razorpay.js';
+import { addToRefunded } from './refundLedger.js';
 
 // Test or live keys, picked by RAZORPAY_MODE (config/razorpay.ts).
 const {
@@ -867,20 +868,13 @@ export class PaymentService {
         // business-state-only idempotency payment.captured above already relies
         // on) but that's a narrower edge case than a bug that was wrong on every
         // single partial refund. Found 2026-10-01 (bug_fixes doc, item 1).
-        const totalAmount = Number(order.total_amount || 0);
-        const alreadyRefunded = Number(order.refunded_amount || 0);
         const refundAmountRupees = Number(refund?.amount || 0) / 100;
-        const newRefundedTotal = Math.min(alreadyRefunded + refundAmountRupees, totalAmount);
-        const { error } = await supabaseAdmin
-          .from('customer_orders')
-          .update({
-            refunded_amount: newRefundedTotal,
-            payment_status: newRefundedTotal >= totalAmount - 0.01 ? 'refunded' : 'partially_refunded',
-          })
-          .eq('id', order.id);
-        if (error) {
-          console.error('[WEBHOOK] Failed to persist refund.processed', { eventId, paymentId, error });
-          throw error;
+        // Added to the stored total, never written over it, so a refund booked
+        // at the same moment is kept (B21).
+        const booked = await addToRefunded(order.id, refundAmountRupees, { known: order, setStatus: true, capAtTotal: true });
+        if (booked == null) {
+          console.error('[WEBHOOK] Failed to persist refund.processed', { eventId, paymentId });
+          throw new Error('Could not record refund.processed on the order');
         }
       }
     }

@@ -70,7 +70,9 @@ describe('cancelOrder — atomic path', () => {
     const fake = installFakeSupabase(supabaseAdmin, (c) =>
       c.table === 'rpc:cancel_customer_order'
         ? ok(cancelledOrder({ payment_method: 'wallet', razorpay_payment_id: null }))
-        : undefined
+        : c.table === 'customer_orders' && c.op === 'update'
+          ? ok([{ id: 'o1' }]) // the refund booking matches the row (B21)
+          : undefined
     );
     await databaseService.cancelOrder('o1');
     expect(refundSpy).not.toHaveBeenCalled();

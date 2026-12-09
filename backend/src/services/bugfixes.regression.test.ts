@@ -267,7 +267,9 @@ describe('Item 1: Razorpay webhook handlers', () => {
     [450, 10000, 500, 'refunded'], // capped at the order total
   ])('refund.processed: already %d + %d paise on a ₹500 order → %d, %s', async (already, paise, expectedTotal, expectedStatus) => {
     const fake = installFakeSupabase(supabaseAdmin, (c) =>
-      c.op === 'select' ? ok({ id: 'o1', total_amount: 500, refunded_amount: already }) : undefined
+      c.op === 'select'
+        ? ok({ id: 'o1', total_amount: 500, refunded_amount: already })
+        : c.op === 'update' ? ok([{ id: 'o1' }]) : undefined // the booking matches the row (B21)
     );
     await paymentService.processWebhookEvent({
       event: 'refund.processed',

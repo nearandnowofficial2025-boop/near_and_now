@@ -203,6 +203,7 @@ describe('refund.processed webhook', () => {
   it('skips refunds this backend already booked, books dashboard refunds', async () => {
     const fake = installFakeSupabase(supabaseAdmin, (c) => {
       if (c.table === 'customer_orders' && c.op === 'select') return ok({ id: 'o1', total_amount: 100, refunded_amount: 0 });
+      if (c.table === 'customer_orders' && c.op === 'update') return ok([{ id: 'o1' }]); // the booking matches the row (B21)
       return undefined;
     });
     await paymentService.processWebhookEvent({ event: 'refund.processed', id: 'evt1', payload: { refund: { entity: { id: 'rf1', payment_id: 'pay_1', amount: 2000, notes: { recorded_by_api: 'true' } } } } });

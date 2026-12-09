@@ -9,6 +9,7 @@ import { runInBackground } from '../utils/background.js';
 import { isInlineImage } from './productImageStorage.js';
 import { istDateString } from '../utils/istDate.js';
 import { getLoosePricesNear } from './loosePrices.service.js';
+import { addToRefunded, claimRefund, releaseRefundClaim } from './refundLedger.js';
 import type {
   CustomerSavedAddress,
   Store,
@@ -407,6 +408,9 @@ export class DatabaseService {
    */
   private async refundWhatIsOwed(orderId: string, customerOrder: any, reasonText?: string): Promise<number> {
     let refundedNow = 0;
+    // Wallet credits are booked on the order before they are made (B21); this
+    // is the part of refundedNow already in refunded_amount.
+    let walletBooked = 0;
     const alreadyRefunded = Number(customerOrder?.refunded_amount || 0);
     const mainIsPaid =
       customerOrder?.payment_status === 'paid' || customerOrder?.payment_status === 'partially_refunded';
@@ -473,21 +477,36 @@ export class DatabaseService {
       ) {
         const amount = Math.round(Math.min(mainLegCap, toRefund) * 100) / 100;
         if (amount > 0.01) {
+          // Book it first: nothing caps a wallet credit, so of two refunds at
+          // the same moment (two admins, or a cancel and a retry) only the one
+          // whose booking lands may credit (B21).
+          let booked = false;
           try {
-            const { error: refundRpcErr } = await supabaseAdmin.rpc('credit_wallet', {
-              p_user_id: customerOrder.customer_id,
-              p_amount: amount,
-              p_reason: 'refund',
-              p_reference_type: 'order',
-              p_reference_id: orderId,
-              p_razorpay_payment_id: null,
-            });
-            if (refundRpcErr) throw refundRpcErr;
-            refundedNow += amount;
-            toRefund -= amount;
-            console.log('Wallet refund credited for cancelled order:', orderId);
-          } catch (refundErr) {
-            console.error('Wallet refund failed (order still cancelled):', refundErr);
+            booked = await claimRefund(orderId, customerOrder, amount, mainIsPaid);
+          } catch (claimErr) {
+            console.error('Wallet refund not booked, so not credited (order still cancelled):', claimErr, { orderId });
+          }
+          if (!booked) {
+            console.error('Wallet refund skipped: another refund changed this order at the same moment; it is read again to see what is still owed', { orderId, amount });
+          } else {
+            try {
+              const { error: refundRpcErr } = await supabaseAdmin.rpc('credit_wallet', {
+                p_user_id: customerOrder.customer_id,
+                p_amount: amount,
+                p_reason: 'refund',
+                p_reference_type: 'order',
+                p_reference_id: orderId,
+                p_razorpay_payment_id: null,
+              });
+              if (refundRpcErr) throw refundRpcErr;
+              refundedNow += amount;
+              walletBooked += amount;
+              toRefund -= amount;
+              console.log('Wallet refund credited for cancelled order:', orderId);
+            } catch (refundErr) {
+              console.error('Wallet refund failed (order still cancelled):', refundErr);
+              await releaseRefundClaim(orderId, customerOrder, amount, mainIsPaid);
+            }
           }
         }
       }
@@ -495,7 +514,8 @@ export class DatabaseService {
         await refundLeg(leg.paymentId, leg.captured);
       }
 
-      if (refundedNow > 0) {
+      const gatewayRefunded = Math.round((refundedNow - walletBooked) * 100) / 100;
+      if (gatewayRefunded > 0) {
         // Checked but not thrown — the refunds have already gone through by
         // this point, so failing the request now would be misleading (the
         // cancel + refund both actually happened). But a silent failure here
@@ -504,17 +524,14 @@ export class DatabaseService {
         // stale status — log it loudly instead.
         // A COD (or never-paid) order keeps its payment_status: only its
         // add-ons were paid, and those are now back with the customer.
-        const newRefunded = alreadyRefunded + refundedNow;
-        const refundUpdate: Record<string, unknown> = { refunded_amount: newRefunded };
-        if (mainIsPaid) {
-          refundUpdate.payment_status = newRefunded >= Number(customerOrder?.total_amount || 0) - 0.01 ? 'refunded' : 'partially_refunded';
-        }
-        const { error: markRefundedErr } = await supabaseAdmin
-          .from('customer_orders')
-          .update(refundUpdate)
-          .eq('id', orderId);
-        if (markRefundedErr) {
-          console.error('CRITICAL: refund succeeded but failed to mark order as refunded (double-refund risk):', markRefundedErr, { orderId });
+        // Added to the stored total, not written over it, so a refund booked
+        // at the same moment is kept (B21).
+        const known = walletBooked > 0
+          ? { refunded_amount: Math.round((alreadyRefunded + walletBooked) * 100) / 100, total_amount: customerOrder?.total_amount }
+          : customerOrder;
+        const recorded = await addToRefunded(orderId, gatewayRefunded, { known, setStatus: mainIsPaid });
+        if (recorded == null) {
+          console.error('CRITICAL: refund succeeded but failed to mark order as refunded (double-refund risk):', { orderId, gatewayRefunded });
         }
       }
     }

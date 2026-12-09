@@ -106,6 +106,7 @@ describe('refundCancelledOrder', () => {
   it('credits the wallet back for a cancelled wallet order and marks it refunded', async () => {
     const fake = installFakeSupabase(supabaseAdmin, (c) => {
       if (c.table === 'customer_orders' && c.op === 'select') return ok({ id: 'o1', status: 'order_cancelled', payment_status: 'paid', payment_method: 'wallet', total_amount: 250, refunded_amount: 0, customer_id: 'u1', razorpay_payment_id: null });
+      if (c.table === 'customer_orders' && c.op === 'update') return ok([{ id: 'o1' }]); // the booking matches the row (B21)
       if (c.table === 'order_addition_requests') return ok([]);
       return ok(null);
     });

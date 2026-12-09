@@ -4,6 +4,7 @@ import { databaseService } from '../services/database.service.js';
 import { supabaseAdmin } from '../config/database.js';
 import { sendError } from '../utils/httpError.js';
 import { runInBackground } from '../utils/background.js';
+import { addToRefunded, claimRefund, releaseRefundClaim } from '../services/refundLedger.js';
 
 export class PaymentController {
   // Create payment order (for online payment)
@@ -292,16 +293,11 @@ export class PaymentController {
       // with real money already refunded, risking exactly the double-refund
       // this fix closes — log it loudly instead, same pattern as cancelOrder's
       // own refund-then-mark-refunded step.
-      const newRefundedTotal = Math.min(alreadyRefunded + refund.amount, totalAmount);
-      const { error: orderUpdateErr } = await supabaseAdmin
-        .from('customer_orders')
-        .update({
-          refunded_amount: newRefundedTotal,
-          payment_status: newRefundedTotal >= totalAmount - 0.01 ? 'refunded' : 'partially_refunded',
-        })
-        .eq('id', order.id);
-      if (orderUpdateErr) {
-        console.error('CRITICAL: Razorpay refund succeeded but failed to persist order state (double-refund risk):', orderUpdateErr, { orderId: order.id, paymentId });
+      // Added to the stored total, never written over it, so a refund booked
+      // at the same moment is kept (B21).
+      const booked = await addToRefunded(order.id, refund.amount, { known: order, setStatus: true, capAtTotal: true });
+      if (booked == null) {
+        console.error('CRITICAL: Razorpay refund succeeded but failed to persist order state (double-refund risk):', { orderId: order.id, paymentId });
       }
 
       res.json(refund);
@@ -357,7 +353,7 @@ export class PaymentController {
 
       const { data: order } = await supabaseAdmin
         .from('customer_orders')
-        .select('id, total_amount, refunded_amount, razorpay_payment_id, payment_method, customer_id')
+        .select('id, total_amount, refunded_amount, razorpay_payment_id, payment_method, customer_id, payment_status')
         .eq('id', data.order_id)
         .maybeSingle();
 
@@ -377,6 +373,15 @@ export class PaymentController {
       if (alreadyRefunded + amount > Number(order.total_amount || 0) + 0.01) {
         await releaseClaim();
         return res.status(409).json({ error: 'Refund would exceed the amount paid for this order' });
+      }
+
+      // A wallet credit has no gateway cap: book it on the order first, so a
+      // second refund of the same order at the same moment (another missing
+      // item, or the order's cancellation) sees it and cannot credit the same
+      // money twice (B21).
+      if (refundMethod === 'wallet' && !(await claimRefund(order.id, order, amount, true))) {
+        await releaseClaim();
+        return res.status(409).json({ error: 'Another refund changed this order just now. Reload it and try again.' });
       }
 
       let razorpayRefundId: string | null = null;
@@ -402,21 +407,23 @@ export class PaymentController {
           if (rpcErr) throw rpcErr;
         }
       } catch (moneyErr) {
-        await releaseClaim(); // nothing moved — let the admin retry
+        // nothing moved — let the admin retry
+        if (refundMethod === 'wallet') await releaseRefundClaim(order.id, order, amount, true);
+        await releaseClaim();
         throw moneyErr;
       }
 
-      const newRefundedTotal = alreadyRefunded + amount;
       // Checked — the actual refund (Razorpay or wallet credit) has already
       // happened by this point, so a silent failure here would leave the
       // order showing as unrefunded despite the money already having moved,
       // risking a double-refund on retry. supabase-js resolves (doesn't
       // reject) on a PostgREST error, so Promise.all alone doesn't surface it.
-      const [orderUpdate, notificationUpdate] = await Promise.all([
-        supabaseAdmin.from('customer_orders').update({
-          refunded_amount: newRefundedTotal,
-          payment_status: newRefundedTotal >= Number(order.total_amount || 0) - 0.01 ? 'refunded' : 'partially_refunded',
-        }).eq('id', order.id),
+      // A wallet refund is already booked; a Razorpay one is added to the
+      // stored total, never written over it (B21).
+      const [orderBooked, notificationUpdate] = await Promise.all([
+        refundMethod === 'wallet'
+          ? Promise.resolve(true)
+          : addToRefunded(order.id, amount, { known: order, setStatus: true }).then((v) => v != null),
         supabaseAdmin.from('admin_notifications').update({
           data: {
             ...data,
@@ -426,9 +433,9 @@ export class PaymentController {
           },
         }).eq('id', notificationId),
       ]);
-      if (orderUpdate.error) {
-        console.error('Failed to persist refund on order (refund already processed!):', orderUpdate.error, { orderId: order.id, razorpayRefundId });
-        throw orderUpdate.error;
+      if (!orderBooked) {
+        console.error('Failed to persist refund on order (refund already processed!):', { orderId: order.id, razorpayRefundId });
+        throw new Error('The refund went through but could not be recorded on the order');
       }
       if (notificationUpdate.error) {
         console.error('Failed to mark refund notification resolved:', notificationUpdate.error, { notificationId });
