@@ -83,9 +83,16 @@ const EditAdminPage = () => {
   const isSelf = !!currentAdmin && currentAdmin.id === id;
 
   // One super admin changing another: the backend refuses a change of role,
-  // status, password or email without the password of the account being changed.
+  // password or email without the password of the account being changed.
+  // Suspending or reactivating does not need it, so a super admin whose
+  // password leaked can still be locked out at once (B32).
   const [accountPassword, setAccountPassword] = useState('');
-  const needsAccountPassword = !isSelf && admin?.role === 'super_admin';
+  const needsAccountPassword =
+    !isSelf &&
+    admin?.role === 'super_admin' &&
+    (formData.role !== admin.role ||
+      formData.email.trim().toLowerCase() !== (admin.email ?? '').trim().toLowerCase() ||
+      formData.password !== '');
 
   useEffect(() => {
     // Unauthorised users never see the form; do not fire the fetch for them.
@@ -430,7 +437,7 @@ const EditAdminPage = () => {
           <Card>
             <CardHeader
               title="This account's password"
-              description="This is another super admin. Changes to it are saved only with that account's own password, not yours."
+              description="This is another super admin. A new role, email or password is saved only with that account's own password, not yours. Suspending it does not need the password."
             />
             <CardBody>
               <FormField label="Account password" htmlFor="admin-account-password" required>

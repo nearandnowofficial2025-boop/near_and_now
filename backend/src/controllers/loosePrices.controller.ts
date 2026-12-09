@@ -192,7 +192,17 @@ export async function adminSetStorePincode(req: Request, res: Response) {
   try {
     if (!UUID_RE.test(String(req.params.storeId))) throw new AppError('Store not found', 404);
     const pin = req.body?.pincode;
-    res.json({ success: true, store: await loose.setStorePincode(req.params.storeId, pin == null || pin === '' ? null : String(pin)) });
+    const next = pin == null || pin === '' ? null : String(pin);
+    // A store's pincode picks its loose-price region. A field partner may fill
+    // in a missing one while onboarding, but not move or clear a store that has
+    // one: that changes what its customers pay (B31).
+    if (req.adminRole === 'field_partner') {
+      const current = await loose.getStorePincode(req.params.storeId);
+      if (current && current !== next) {
+        return res.status(403).json({ error: 'This store already has a pincode. Ask an admin to change it.' });
+      }
+    }
+    res.json({ success: true, store: await loose.setStorePincode(req.params.storeId, next) });
   } catch (err) {
     return sendError(res, 'loosePrices.adminSetStorePincode', 'Could not change the pincode', err);
   }

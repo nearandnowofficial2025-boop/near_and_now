@@ -157,21 +157,29 @@ export async function getStoreDetail(req: Request, res: Response) {
     if (error) return sendError(res, 'adminEntityDetail.getStoreDetail', 'Could not load the store', error, undefined, { success: false });
     if (!store || store.deleted_at) return res.status(404).json({ success: false, error: 'That store no longer exists.' });
 
+    // Field partners onboard stores; the store's orders, sales and payouts are
+    // not theirs to see (B31). Same shape, so a screen built for admins still
+    // renders, with the business figures left empty and `restricted: true`.
+    const restricted = req.adminRole === 'field_partner';
+    const none = Promise.resolve({ data: [] as any[] });
+
     const [owner, images, docs, productsActive, productsAll, payouts, orders] = await Promise.all([
       supabaseAdmin.from('app_users').select('name, phone, email, created_at').eq('id', store.owner_id).maybeSingle(),
       supabaseAdmin.from('store_images').select('*').eq('store_id', id).order('sort_order', { ascending: true }),
       supabaseAdmin.from('store_verification_documents').select('doc_type, status, storage_path, number').eq('store_id', id),
       supabaseAdmin.from('products').select('id', { count: 'exact', head: true }).eq('store_id', id).eq('is_active', true).is('deleted_at', null),
       supabaseAdmin.from('products').select('id', { count: 'exact', head: true }).eq('store_id', id).is('deleted_at', null),
-      supabaseAdmin.from('store_payouts').select('net_amount, status').eq('store_id', id).limit(PAGE * 5),
-      readAll((from, to) =>
-        supabaseAdmin
-          .from('store_orders')
-          .select('id, customer_order_id, status, subtotal_amount, created_at, accepted_at, ready_at, delivered_at, cancelled_at')
-          .eq('store_id', id)
-          .order('created_at', { ascending: false })
-          .range(from, to),
-      ),
+      restricted ? none : supabaseAdmin.from('store_payouts').select('net_amount, status').eq('store_id', id).limit(PAGE * 5),
+      restricted
+        ? Promise.resolve({ rows: [] as any[], capped: false })
+        : readAll((from, to) =>
+            supabaseAdmin
+              .from('store_orders')
+              .select('id, customer_order_id, status, subtotal_amount, created_at, accepted_at, ready_at, delivered_at, cancelled_at')
+              .eq('store_id', id)
+              .order('created_at', { ascending: false })
+              .range(from, to),
+          ),
     ]);
 
     const docByType = new Map((docs.data ?? []).map((d: any) => [d.doc_type, d]));
@@ -221,7 +229,8 @@ export async function getStoreDetail(req: Request, res: Response) {
       documents,
       products: { active: productsActive.count ?? 0, total: productsAll.count ?? 0 },
       // Whether this shop may change the price of its own custom items, and what it changed lately.
-      price_editing: await customPriceSummary(String(id)).catch(() => null),
+      price_editing: restricted ? null : await customPriceSummary(String(id)).catch(() => null),
+      restricted,
       payouts: { pending: sum(payouts.data, 'net_amount', 'pending'), paid: sum(payouts.data, 'net_amount', 'paid') },
       stats: { ...summarise(rows, Date.now()), capped: orders.capped },
       recent: await recentOrders(orders.rows.map((o: any) => ({ customer_order_id: o.customer_order_id, status: o.status, amount: Number(o.subtotal_amount) || 0, created_at: o.created_at }))),

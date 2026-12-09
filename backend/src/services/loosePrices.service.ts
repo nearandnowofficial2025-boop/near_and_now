@@ -965,6 +965,14 @@ export async function assignPincode(pincode: string, regionId: string | null, ad
   return { pincode, region_id: regionId, valid_from: from };
 }
 
+/** A store's pincode as saved now (null when it has none); 404 when there is no such store. */
+export async function getStorePincode(storeId: string): Promise<string | null> {
+  const { data, error } = await supabaseAdmin.from('stores').select('pincode').eq('id', storeId).maybeSingle();
+  if (error) throw error;
+  if (!data) throw new AppError('Store not found', 404);
+  return (data as { pincode: string | null }).pincode ?? null;
+}
+
 export async function setStorePincode(storeId: string, pincode: string | null) {
   if (pincode != null && !PINCODE_RE.test(String(pincode))) throw new AppError('Pincode must be 6 digits', 400);
   const { data, error } = await supabaseAdmin.from('stores').update({ pincode }).eq('id', storeId).select('id, pincode').maybeSingle();

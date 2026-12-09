@@ -629,7 +629,7 @@ export async function setStoreApproval(req: Request, res: Response) {
 
     const { data: store, error: readError } = await supabaseAdmin
       .from('stores')
-      .select('id, is_approved')
+      .select('id, name, is_approved')
       .eq('id', storeId)
       .is('deleted_at', null)
       .maybeSingle();
@@ -672,6 +672,19 @@ export async function setStoreApproval(req: Request, res: Response) {
     if (!updated || updated.length === 0) return res.status(404).json({ success: false, error: 'That store no longer exists.' });
 
     await logAdminActivity(req, approved ? 'STORE_APPROVED' : 'STORE_APPROVAL_REVOKED', storeId, { by_role: req.adminRole ?? null });
+    // Every admin's bell, as when the panel approves (B30): a store going live,
+    // possibly on a field partner's word alone, must not be seen only in the audit log.
+    const actorAdminId = req.adminId;
+    if (actorAdminId) {
+      runInBackground('adminStores.setStoreApproval.notifyAdmins', () =>
+        notificationService.notifyAdminsOfReviewAction({
+          actorAdminId,
+          category: 'store',
+          action: approved ? 'approved' : 'revoked',
+          entityLabel: String((store as { name?: string | null }).name ?? storeId),
+        })
+      );
+    }
     if (approved) {
       // Tells the shopkeeper's phone. The approval is already saved, so a failure here is not the caller's problem.
       runInBackground('adminStores.setStoreApproval.notify', () => notificationService.notifyStoreApproved(storeId));

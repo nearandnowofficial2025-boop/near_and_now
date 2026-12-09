@@ -140,6 +140,14 @@ export class AdminController {
         return res.status(401).json({ error: 'That code is not right, or it has already been used. Wait for the next code and try again.', two_factor_required: true });
       }
 
+      // Field partners work in KeepCheck only. The admin panel says it is the
+      // panel, and is refused before any session exists: it used to sign them
+      // in and straight out again, and that sign-out stopped their location
+      // sharing, closing KeepCheck's store screens on their phone (B35).
+      if ((req.body as { client?: unknown }).client === 'panel' && (admin as any).role === 'field_partner') {
+        return res.status(403).json({ error: 'Field partner accounts work in the KeepCheck app only. Sign in there.', code: 'field_partner_panel' });
+      }
+
       const token = crypto.randomUUID();
       const expiresAt = new Date(Date.now() + 12 * 60 * 60 * 1000).toISOString();
 
@@ -366,13 +374,31 @@ export class AdminController {
         return res.status(400).json({ error: 'That role does not exist.' });
       }
 
-      // Another super admin's account: changing its role, status, password or
-      // email needs that account's own password. Without this the delete rule
-      // below could be walked around (demote, then delete; or reset the
-      // password, then use it).
-      if (id !== req.adminId && (role !== undefined || status !== undefined || password !== undefined || email !== undefined)) {
-        const refusal = await superAdminGuard(req, id, account_password, 'change');
-        if (refusal) return res.status(refusal.status).json({ error: refusal.error, account_password_required: true });
+      // Another super admin's account: changing its role, password or email
+      // needs that account's own password. Without this the delete rule below
+      // could be walked around (demote, then delete; or reset the password,
+      // then use it). Only real changes count: the panel sends the current
+      // role and email back on every save.
+      //
+      // Suspending or reactivating does NOT need it (B32): if a super admin's
+      // password leaks, the thief can change it, and the other super admins
+      // must still be able to lock that account at once. Suspending ends the
+      // account's sessions (below); it can be undone by any super admin.
+      if (id !== req.adminId) {
+        const { data: target, error: targetError } = await supabaseAdmin
+          .from('admins')
+          .select('role, email')
+          .eq('id', id)
+          .maybeSingle();
+        if (targetError) return sendError(res, 'AdminController.updateAdmin', 'Could not check that admin account.', targetError);
+        if (!target) return res.status(404).json({ error: 'That admin account no longer exists.' });
+        const current = target as { role: string; email: string | null };
+        const roleChanges = role !== undefined && role !== current.role;
+        const emailChanges = email !== undefined && email.toLowerCase().trim() !== String(current.email ?? '').toLowerCase().trim();
+        if (roleChanges || emailChanges || password !== undefined) {
+          const refusal = await superAdminGuard(req, id, account_password, 'change');
+          if (refusal) return res.status(refusal.status).json({ error: refusal.error, account_password_required: true });
+        }
       }
 
       // deleteAdmin already blocks self-delete; this closes the equivalent
@@ -457,6 +483,19 @@ export class AdminController {
         if (currentToken) revoke = revoke.neq('session_token', currentToken);
         const { error: revokeError } = await revoke;
         if (revokeError) console.error('Failed to end other admin sessions after password change:', revokeError);
+      }
+
+      // Another admin suspended or deactivated, or their password reset by a
+      // super admin: end every session they have (B37). requireAdmin already
+      // refuses an inactive account, but a password reset after a leak left
+      // the leaked session working until it expired (up to 12 hours).
+      if (id !== req.adminId && ((status !== undefined && status !== 'active') || password !== undefined)) {
+        const { error: endError } = await supabaseAdmin
+          .from('admin_sessions')
+          .update({ logged_out_at: new Date().toISOString() })
+          .eq('admin_id', id)
+          .is('logged_out_at', null);
+        if (endError) console.error('Failed to end the sessions of a suspended or reset admin:', endError, { id });
       }
 
       res.json({ admin: data });

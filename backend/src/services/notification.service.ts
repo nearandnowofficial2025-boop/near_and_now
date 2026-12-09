@@ -583,8 +583,8 @@ export class NotificationService {
    */
   async notifyAdminsOfReviewAction(params: {
     actorAdminId: string;
-    category: 'store_profile_change' | 'rider_profile_change' | 'store_verification_doc' | 'rider_verification_doc' | 'product_submission' | 'store_image' | 'rider_payout' | 'rider_cash_deposit' | 'store_payout' | 'store_payout_account';
-    action: 'approved' | 'rejected' | 'paid' | 'received' | 'registered';
+    category: 'store' | 'store_profile_change' | 'rider_profile_change' | 'store_verification_doc' | 'rider_verification_doc' | 'product_submission' | 'store_image' | 'rider_payout' | 'rider_cash_deposit' | 'store_payout' | 'store_payout_account';
+    action: 'approved' | 'rejected' | 'revoked' | 'paid' | 'received' | 'registered';
     entityLabel: string;
     rejectionReason?: string | null;
   }) {
@@ -600,6 +600,7 @@ export class NotificationService {
     const actorRole = actor?.role ?? null;
 
     const CATEGORY_LABEL: Record<typeof category, string> = {
+      store: 'store',
       store_profile_change: 'store profile change request',
       rider_profile_change: 'rider profile change request',
       store_verification_doc: 'store verification document',

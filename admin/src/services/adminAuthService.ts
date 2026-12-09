@@ -145,7 +145,9 @@ export async function authenticateAdmin(email: string, password: string, totpCod
     response = await fetch(apiUrl('/api/admin/login'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ email: normalizedEmail, password, ...(totpCode ? { totp_code: totpCode } : {}) }),
+      // `client: 'panel'`: the backend then refuses field partner accounts
+      // before making a session (they work in KeepCheck only, B35).
+      body: JSON.stringify({ email: normalizedEmail, password, client: 'panel', ...(totpCode ? { totp_code: totpCode } : {}) }),
     });
   } catch (error) {
     // Network-level failure only (DNS/offline/etc) — a real HTTP response,
@@ -180,7 +182,8 @@ export async function authenticateAdmin(email: string, password: string, totpCod
   const { admin, token } = (await response.json()) as { admin: Admin; token: string };
 
   // Field partners have no access to anything in this panel (the database
-  // refuses them too). End the session just made and say where to go.
+  // refuses them too). The backend refuses them at sign-in now; this is the
+  // fallback for an older backend: end the session just made and say where to go.
   if (admin.role === 'field_partner') {
     await fetch(apiUrl('/api/admin/logout'), { method: 'POST', headers: { Authorization: `Bearer ${token}` } }).catch(() => undefined);
     throw new Error('Field partner accounts work in the KeepCheck app only. Sign in there.');
