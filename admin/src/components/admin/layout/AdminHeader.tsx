@@ -81,6 +81,7 @@ function notifIcon(type: string): NotifIcon {
     case 'rider_document_uploaded':
     case 'rider_document_removed':
     case 'rider_verification_submitted':
+    case 'order_waiting_for_rider':
       return Truck;
     case 'owner_photo_updated':
     case 'store_image_added':

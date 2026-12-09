@@ -13,6 +13,8 @@ import * as contingency from '../services/contingency.service.js';
 
 const OPEN_ORDERS = '("order_delivered","order_cancelled")';
 const HOUR = 60 * 60 * 1000;
+/** A rider counts as online only if their app reported in this recently (same 10 minutes as Diagnostics). */
+const RIDER_REPORTING_MS = 10 * 60 * 1000;
 
 async function count(table: string, filter: (q: any) => any = (q) => q): Promise<number> {
   const { count: n, error } = await filter(supabaseAdmin.from(table).select('*', { count: 'exact', head: true }));
@@ -56,7 +58,9 @@ export async function getOverview(_req: Request, res: Response) {
       safe(() => count('stores', (q) => q.eq('is_active', true).eq('is_approved', true).is('deleted_at', null))),
       safe(() => count('stores', (q) => q.eq('is_approved', true).is('deleted_at', null))),
       safe(() => count('stores', (q) => q.eq('is_approved', false).is('deleted_at', null).not('verification_submitted_at', 'is', null))),
-      safe(() => count('delivery_partners', (q) => q.eq('is_online', true).eq('status', 'active'))),
+      // Online AND heard from in the last 10 minutes: a rider whose app was closed without going offline
+      // keeps is_online for good and used to be counted here (B27). Dispatch applies the same idea.
+      safe(() => count('delivery_partners', (q) => q.eq('is_online', true).eq('status', 'active').gte('last_seen', new Date(Date.now() - RIDER_REPORTING_MS).toISOString()))),
       safe(() => count('delivery_partners', (q) => q.eq('status', 'active'))),
       safe(() => count('delivery_partners', (q) => q.eq('status', 'pending_verification'))),
       safe(() => count('store_verification_documents', (q) => q.eq('status', 'pending'))),

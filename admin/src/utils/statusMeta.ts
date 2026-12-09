@@ -272,6 +272,7 @@ const NOTIFICATION_TYPE: StatusTable = {
   order_delivered: { label: 'Order delivered', tone: 'success' },
   order_cancelled: { label: 'Order cancelled', tone: 'danger' },
   refund_required: { label: 'Refund required', tone: 'warning' },
+  order_waiting_for_rider: { label: 'Waiting for a rider', tone: 'danger' },
   new_user: { label: 'New customer', tone: 'info' },
   product_updated: { label: 'Product updated', tone: 'neutral' },
   store_added: { label: 'Store added', tone: 'brand' },

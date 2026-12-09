@@ -16,6 +16,7 @@ import { AppError, sendError } from '../utils/httpError.js';
 import { runInBackground } from '../utils/background.js';
 import { gstinRejectionMessage, verifyGstin } from '../services/gstVerification.service.js';
 import { haversineKm } from '../utils/geo.js';
+import { isPastPickup } from '../utils/orderStages.js';
 import { PLACEMENT_RADIUS_KM } from '../services/storeAllocation.service.js';
 
 // Normal forward order-of-progress, excluding order_cancelled (which is a
@@ -542,6 +543,18 @@ export class OrdersController {
       // A store that declined its part has its row closed as 'order_cancelled';
       // the blanket write must not march it through the later statuses.
       await supabaseAdmin.from('store_orders').update({ status }).eq('customer_order_id', orderId).neq('status', 'order_cancelled');
+
+      // Moved past pickup by hand: the shops' stops are handed over too. Left at 'accepted', the shop's
+      // Active tab kept the finished order (pickup code and all) for a week and the rider app stayed on the
+      // pickup-code screen, with no way to reach the delivery OTP (B23).
+      if (isPastPickup(status)) {
+        const { error: allocErr } = await supabaseAdmin
+          .from('order_store_allocations')
+          .update({ status: 'picked_up', picked_up_at: new Date().toISOString() })
+          .eq('order_id', orderId)
+          .eq('status', 'accepted');
+        if (allocErr) console.error('[updateOrderStatus] could not close the stores\' pickups:', allocErr, { orderId, status });
+      }
 
       // Forcing 'ready_for_pickup' used to skip the dispatch that
       // finalize_order_if_ready triggers, so no rider was ever offered the

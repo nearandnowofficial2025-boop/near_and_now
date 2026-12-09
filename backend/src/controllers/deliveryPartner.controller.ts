@@ -11,6 +11,7 @@ import { fileMatchesDeclaredExt } from '../utils/fileSignature.js';
 import { sendError } from '../utils/httpError.js';
 import { createImageUploadUrl } from '../services/imageUploadUrls.js';
 import { runInBackground } from '../utils/background.js';
+import { ORDER_STATUSES_AT_PICKUP, isAtPickup, isPastPickup } from '../utils/orderStages.js';
 import { selectInChunks } from '../utils/selectInChunks.js';
 import { fetchAllRows } from '../utils/fetchAllRows.js';
 import { resolveEarningsWindow, summariseRiderEarnings, type EarningsOrder, type EarningsPayout } from '../utils/riderEarnings.js';
@@ -1389,10 +1390,9 @@ export class DeliveryPartnerController {
         notes: 'Order delivered to customer',
       });
 
-      // Notify customer (best-effort)
-      try {
-        await notificationService.sendOrderNotification(orderId, 'order_delivered');
-      } catch { /* non-critical */ }
+      // Notify customer (best-effort, in the background like the other status pushes: the rider's tap
+      // used to wait for the push to be sent, O12).
+      runInBackground('order_delivered notification', () => notificationService.sendOrderNotification(orderId, 'order_delivered'));
       await settleDeliveredOrder(orderId, riderId);
 
       res.json({ success: true });
@@ -2562,12 +2562,16 @@ export class DeliveryPartnerController {
       });
 
       const o = order as any;
+      // An order an admin moved past pickup by hand is past pickup for the rider too, even where a
+      // store's allocation still says 'accepted' (B23): otherwise the app stays on the code screen and
+      // never reaches the delivery OTP.
+      const handedOver = isPastPickup(o.status);
       const stops = (allocations || []).map((a: any) => ({
         allocation_id: a.id,
         sequence_number: a.sequence_number,
-        status: a.status,
-        picked_up: a.status === 'picked_up',
-        pickup_code_required: a.status === 'accepted',
+        status: handedOver && a.status === 'accepted' ? 'picked_up' : a.status,
+        picked_up: a.status === 'picked_up' || handedOver,
+        pickup_code_required: a.status === 'accepted' && !handedOver,
         picked_up_at: a.picked_up_at,
         store: {
           id: a.store_id,
@@ -2621,7 +2625,7 @@ export class DeliveryPartnerController {
       }
 
       const { data: orderRow } = await supabaseAdmin
-        .from('customer_orders').select('id').eq('id', orderId).eq('assigned_driver_id', req.riderId!).maybeSingle();
+        .from('customer_orders').select('id, status').eq('id', orderId).eq('assigned_driver_id', req.riderId!).maybeSingle();
       if (!orderRow) return res.status(403).json({ error: 'Not authorized for this order' });
 
       const { data: alloc } = await supabaseAdmin
@@ -2631,6 +2635,13 @@ export class DeliveryPartnerController {
 
       if (!alloc) return res.status(404).json({ error: 'Allocation not found' });
       if ((alloc as any).status === 'picked_up') return res.json({ success: true, already_done: true });
+      // Only while the rider is collecting. A code typed after an admin moved the order on by hand used
+      // to drag a delivered order back to "picked up" (B24).
+      const orderStatus = String((orderRow as any).status ?? '');
+      if (isPastPickup(orderStatus)) return res.json({ success: true, already_done: true, all_stores_done: true });
+      if (!isAtPickup(orderStatus)) {
+        return res.status(409).json({ error: orderStatus === 'order_cancelled' ? 'This order was cancelled.' : `Cannot verify — the order is ${orderStatus}` });
+      }
       if ((alloc as any).status !== 'accepted') {
         return res.status(409).json({ error: `Cannot verify — status is ${(alloc as any).status}` });
       }
@@ -2670,10 +2681,12 @@ export class DeliveryPartnerController {
         .order('sequence_number', { ascending: true });
 
       if (!remaining?.length) {
-        // All stores done — driver heading to customer
+        // All stores done — driver heading to customer. Both writes are guarded (B24): the order only
+        // moves on from the pickup stage, and a store that declined keeps its closed row (it used to be
+        // stamped "picked up" and never reached "delivered", a phantom order in that shop's history).
         await Promise.all([
-          supabaseAdmin.from('customer_orders').update({ status: 'order_picked_up' }).eq('id', orderId),
-          supabaseAdmin.from('store_orders').update({ status: 'order_picked_up', picked_up_at: new Date().toISOString() }).eq('customer_order_id', orderId),
+          supabaseAdmin.from('customer_orders').update({ status: 'order_picked_up' }).eq('id', orderId).in('status', [...ORDER_STATUSES_AT_PICKUP]),
+          supabaseAdmin.from('store_orders').update({ status: 'order_picked_up', picked_up_at: new Date().toISOString() }).eq('customer_order_id', orderId).neq('status', 'order_cancelled'),
           supabaseAdmin.from('order_status_history').insert({ customer_order_id: orderId, status: 'order_picked_up', notes: 'All stores picked up — driver en route to customer' }),
         ]);
         runInBackground('order_shipped notification', () => notificationService.sendOrderNotification(orderId, 'order_shipped'));
@@ -2688,7 +2701,7 @@ export class DeliveryPartnerController {
         const doneCount = totalStores - remaining.length;
         const nextStoreName = (nextStore as any)?.name || 'next stop';
         await Promise.all([
-          supabaseAdmin.from('customer_orders').update({ status: 'picking_up' }).eq('id', orderId),
+          supabaseAdmin.from('customer_orders').update({ status: 'picking_up' }).eq('id', orderId).in('status', [...ORDER_STATUSES_AT_PICKUP]),
           supabaseAdmin.from('order_status_history').insert({
             customer_order_id: orderId,
             status: 'picking_up',

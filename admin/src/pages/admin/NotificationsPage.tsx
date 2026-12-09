@@ -35,7 +35,7 @@ import {
  * header bell uses too, so both surfaces agree.
  */
 type KnownNotificationType =
-  | 'new_order' | 'order_delivered' | 'order_cancelled' | 'refund_required'
+  | 'new_order' | 'order_delivered' | 'order_cancelled' | 'refund_required' | 'order_waiting_for_rider'
   | 'new_user' | 'system' | 'product_updated' | 'store_added'
   | 'document_uploaded' | 'document_removed' | 'verification_submitted'
   | 'rider_document_uploaded' | 'rider_document_removed' | 'rider_verification_submitted'
@@ -75,6 +75,7 @@ const TYPE_ICON: Record<string, IconComponent> = {
   order_delivered: ShoppingBag,
   order_cancelled: ShoppingBag,
   refund_required: IndianRupee,
+  order_waiting_for_rider: Truck,
   new_user: Users,
   system: AlertCircle,
   product_updated: Package,
@@ -101,7 +102,7 @@ const TYPE_ICON: Record<string, IconComponent> = {
 
 /** Every known type is filterable; grouped so the Select stays scannable. */
 const FILTER_GROUPS: { label: string; types: KnownNotificationType[] }[] = [
-  { label: 'Orders and payments', types: ['new_order', 'order_delivered', 'order_cancelled', 'refund_required'] },
+  { label: 'Orders and payments', types: ['new_order', 'order_delivered', 'order_cancelled', 'refund_required', 'order_waiting_for_rider'] },
   { label: 'Customers and support', types: ['new_user', 'support_message'] },
   {
     label: 'Stores',

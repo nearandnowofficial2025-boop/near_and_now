@@ -10,6 +10,7 @@ import { fetchCandidateStores, fetchStoreStock, REALLOCATION_MAX_RADIUS_KM, with
 import { sendError } from '../utils/httpError.js';
 import { runInBackground } from '../utils/background.js';
 import { runLooseDailyJobs } from '../services/loosePrices.service.js';
+import { isPastPickup } from '../utils/orderStages.js';
 
 declare module 'express' {
   interface Request {
@@ -295,6 +296,7 @@ export class ShopkeeperController {
         .filter((alloc: any) => isPaymentReady(orderMap[alloc.order_id] || {}))
         .map((alloc: any) => {
         const order = orderMap[alloc.order_id] || {};
+        const allocStatus = shopAllocationStatus(alloc.status, order.status);
         const storeCoords = storeCoordsMap[alloc.store_id];
         let distance: string | null = null;
         if (storeCoords && order.delivery_latitude) {
@@ -308,9 +310,9 @@ export class ShopkeeperController {
           // For multi-store owners the app labels each order with its store.
           store_name: storeCoordsMap[alloc.store_id]?.name ?? null,
           order_code: order.order_code,
-          alloc_status: alloc.status,
+          alloc_status: allocStatus,
           sequence_number: alloc.sequence_number,
-          pickup_code: alloc.status === 'accepted' ? alloc.pickup_code : null,
+          pickup_code: allocStatus === 'accepted' ? alloc.pickup_code : null,
           accepted_item_ids: alloc.accepted_item_ids || [],
           customer_area: order.delivery_address,
           customer_distance: distance,
@@ -320,7 +322,7 @@ export class ShopkeeperController {
           // reallocated or late-paid order reaches its store minutes after
           // the customer placed it, and timing it from placed_at meant the
           // third store in a reallocation never got the popup. (2026-10-12)
-          offered_at: alloc.status === 'pending_acceptance'
+          offered_at: allocStatus === 'pending_acceptance'
             ? allocationOfferedAt(alloc.created_at, order, paidAtByOrder[alloc.order_id])
             : null,
           receiver_name: order.receiver_name || null,
@@ -329,7 +331,9 @@ export class ShopkeeperController {
           items: itemsByOrderAndStore[`${alloc.order_id}:${alloc.store_id}`] || [],
           accepted_at: alloc.accepted_at,
         };
-      });
+      })
+        // ?active=true lists only what the shop still has to answer or hand over (B23).
+        .filter((row) => statuses.includes(row.alloc_status));
 
       // Offers in the same shape. alloc_status: 'pending_acceptance' (answer
       // now; the app rings), 'held' (answered, waiting for the outcome: app
@@ -1379,6 +1383,20 @@ async function respondToOffer(req: Request, res: Response, offerId: string, acce
   });
 }
 
+/**
+ * What a shop should see for one of its allocations. The allocation can lag
+ * behind its order: an admin moved the order past pickup by hand (B23), or an
+ * older path finished it without closing the allocation. The order decides:
+ * a handed-over or finished order is never still "to prepare", and never shows
+ * its pickup code.
+ */
+export function shopAllocationStatus(allocStatus: string, orderStatus: unknown): string {
+  if (allocStatus !== 'accepted' && allocStatus !== 'pending_acceptance') return allocStatus;
+  if (orderStatus === 'order_cancelled') return 'cancelled';
+  if (isPastPickup(orderStatus)) return allocStatus === 'accepted' ? 'picked_up' : 'rejected';
+  return allocStatus;
+}
+
 /** Whether `id` is one of these stores' offers (offers and allocations share the accept/reject routes). */
 async function findOwnOffer(id: string, storeIds: string[]): Promise<boolean> {
   if (!UUID_RE.test(String(id))) return false;
@@ -1760,7 +1778,72 @@ export async function redispatchWaitingOrders(): Promise<number> {
       console.error('[redispatchWaitingOrders] broadcast failed:', err, { orderId: o.id });
     }
   }
+  await alertOrdersWaitingForRider(((waiting || []) as any[]).map((o) => o.id as string))
+    .catch((err) => console.error('[redispatchWaitingOrders] waiting-for-rider alert failed:', err));
   return offered;
+}
+
+/** After this many minutes ready with no rider, the admins are told (once at each mark). */
+const WAITING_FOR_RIDER_ALERT_MINUTES = [5, 15] as const;
+export const WAITING_FOR_RIDER_ALERT_TYPE = 'order_waiting_for_rider';
+
+/**
+ * B26 (docs/bug-register-2026-12.md): an order ready for a rider that nobody
+ * takes was offered again every minute for 6 hours and then left, with no one
+ * told; the customer saw "finding a delivery partner" the whole time. Each
+ * waiting order now raises one admin notification at 5 minutes and one at 15,
+ * counted from its latest "ready for pickup" (a rider releasing it starts a new
+ * wait). Already-sent alerts are looked up first, so a sweep running every
+ * minute (or on two instances) does not repeat them. Returns how many it sent.
+ */
+export async function alertOrdersWaitingForRider(orderIds: string[], now = Date.now()): Promise<number> {
+  if (!orderIds.length) return 0;
+  const { data: readyRows, error } = await supabaseAdmin
+    .from('order_status_history')
+    .select('customer_order_id, created_at')
+    .in('customer_order_id', orderIds)
+    .eq('status', 'ready_for_pickup');
+  if (error) throw error;
+
+  const readySince = new Map<string, number>();
+  for (const r of (readyRows || []) as Array<{ customer_order_id: string; created_at: string }>) {
+    const t = Date.parse(r.created_at);
+    if (Number.isFinite(t) && t > (readySince.get(r.customer_order_id) ?? -Infinity)) readySince.set(r.customer_order_id, t);
+  }
+  const due: Array<{ orderId: string; readyAt: string; minutes: number }> = [];
+  for (const [orderId, t] of readySince) {
+    const waited = (now - t) / 60_000;
+    const minutes = [...WAITING_FOR_RIDER_ALERT_MINUTES].reverse().find((m) => waited >= m);
+    if (minutes) due.push({ orderId, readyAt: new Date(t).toISOString(), minutes });
+  }
+  if (!due.length) return 0;
+
+  const oldest = Math.min(...due.map((d) => Date.parse(d.readyAt)));
+  const { data: sent, error: sentErr } = await supabaseAdmin
+    .from('admin_notifications')
+    .select('data')
+    .eq('type', WAITING_FOR_RIDER_ALERT_TYPE)
+    .gte('created_at', new Date(oldest).toISOString());
+  if (sentErr) throw sentErr;
+  const key = (orderId: unknown, readyAt: unknown, minutes: unknown) => `${orderId}|${readyAt}|${minutes}`;
+  const sentKeys = new Set(((sent || []) as Array<{ data: any }>).map((n) => key(n.data?.order_id, n.data?.ready_at, n.data?.minutes)));
+  const fresh = due.filter((d) => !sentKeys.has(key(d.orderId, d.readyAt, d.minutes)));
+  if (!fresh.length) return 0;
+
+  const { data: orders } = await supabaseAdmin.from('customer_orders').select('id, order_code').in('id', fresh.map((d) => d.orderId));
+  const codeOf = new Map(((orders || []) as Array<{ id: string; order_code: string | null }>).map((o) => [o.id, o.order_code]));
+  const rows = fresh.map((d) => {
+    const label = codeOf.get(d.orderId) ? `#${codeOf.get(d.orderId)}` : d.orderId.slice(0, 8);
+    return {
+      type: WAITING_FOR_RIDER_ALERT_TYPE,
+      title: d.minutes >= 15 ? `Order ${label} still has no rider` : `Order ${label} is waiting for a rider`,
+      message: `Ready for pickup for ${d.minutes} minutes and no rider has taken it. Call a rider near the store, assign one, or cancel the order.`,
+      data: { order_id: d.orderId, order_code: codeOf.get(d.orderId) ?? null, ready_at: d.readyAt, minutes: d.minutes },
+    };
+  });
+  const { error: insertErr } = await supabaseAdmin.from('admin_notifications').insert(rows);
+  if (insertErr) throw insertErr;
+  return rows.length;
 }
 
 const UNPAID_ORDER_TTL_MS = 15 * 60 * 1000; // 15 minutes

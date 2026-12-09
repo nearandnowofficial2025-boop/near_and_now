@@ -298,7 +298,8 @@ const CHECKS: Check[] = [
     title: 'Riders online',
     run: async () => {
       const [online, active] = await Promise.all([
-        count('delivery_partners', (q) => q.eq('is_online', true).eq('status', 'active')),
+        // Reporting in the last 10 minutes: a closed app can leave is_online on for days (B27).
+        count('delivery_partners', (q) => q.eq('is_online', true).eq('status', 'active').gte('last_seen', ago(10 * MIN))),
         count('delivery_partners', (q) => q.eq('status', 'active')),
       ]);
       const open = await count('customer_orders', (q) => q.not('status', 'in', OPEN_ORDERS));
