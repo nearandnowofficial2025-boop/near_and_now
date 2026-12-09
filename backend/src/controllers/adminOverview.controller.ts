@@ -1,6 +1,7 @@
 import { Request, Response } from 'express';
 import bcrypt from 'bcryptjs';
 import { supabaseAdmin } from '../config/database.js';
+import { loadAdminProfile } from './adminProfiles.controller.js';
 import { sendError } from '../utils/httpError.js';
 import * as contingency from '../services/contingency.service.js';
 
@@ -173,10 +174,15 @@ export async function getMe(req: Request, res: Response) {
     const { data: twoFactor, error: twoFactorError } = await supabaseAdmin.from('admin_two_factor').select('enabled').eq('admin_id', req.adminId).maybeSingle();
     if (!twoFactorError) twoStep = Boolean((twoFactor as { enabled?: boolean } | null)?.enabled);
 
+    // Personal details and ID card (read-only here and in KeepCheck; a super admin enters them on the website).
+    const personal = await loadAdminProfile(req.adminId);
+
     const token = currentToken(req);
     res.json({
       success: true,
       admin,
+      profile: personal.profile,
+      id_card: personal.id_card,
       two_step: twoStep,
       sessions: (sessions ?? []).map((s: any) => ({
         id: s.id,

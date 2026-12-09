@@ -1846,3 +1846,59 @@ export async function removeStoreProduct(storeId: string, productId: string): Pr
     method: 'DELETE',
   });
 }
+
+// ── Personal details and ID card of admin accounts (2026-12-09) ─────────────
+// A super admin enters them here; the account's owner sees them on their
+// profile page and in the KeepCheck app, read-only in both.
+
+export interface AdminPersonalDetails {
+  date_of_birth: string | null;
+  blood_group: string | null;
+  residential_address: string | null;
+  /** WhatsApp number, +91 and ten digits. */
+  phone: string | null;
+  updated_at: string | null;
+}
+
+export interface AdminIdCard {
+  /** Short-lived link to the PDF. */
+  url: string;
+  pages: number;
+  landscape: boolean;
+  uploaded_at: string | null;
+}
+
+export interface AdminProfileResponse {
+  profile: AdminPersonalDetails;
+  id_card: AdminIdCard | null;
+  /** True before migration 20261209010000 is run. */
+  setup_needed?: boolean;
+  id_card_rules?: { long_mm: number; short_mm: number; max_pages: number; max_bytes: number; text: string };
+  blood_groups?: string[];
+}
+
+export async function getAdminProfile(adminId: string): Promise<AdminProfileResponse> {
+  return adminApiFetch<AdminProfileResponse>(`/api/admin/profiles/${adminId}`);
+}
+
+export async function saveAdminProfile(
+  adminId: string,
+  details: Partial<Record<'date_of_birth' | 'blood_group' | 'residential_address' | 'phone', string>>,
+): Promise<AdminProfileResponse> {
+  return adminApiFetch<AdminProfileResponse>(`/api/admin/profiles/${adminId}`, { method: 'PUT', body: JSON.stringify(details) });
+}
+
+/** Uploads the ID card PDF. The server refuses one that is not the size of a standard ID card and says what it found. */
+export async function uploadAdminIdCard(adminId: string, file: File): Promise<AdminProfileResponse> {
+  const form = new FormData();
+  form.append('file', file);
+  // Not adminApiFetch: the browser must set the multipart Content-Type itself.
+  const res = await fetch(`${API_BASE}/api/admin/profiles/${adminId}/id-card`, { method: 'POST', headers: adminAuthHeaders(), body: form });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data?.error || data?.message || `Upload failed (${res.status})`);
+  return data as AdminProfileResponse;
+}
+
+export async function deleteAdminIdCard(adminId: string): Promise<AdminProfileResponse> {
+  return adminApiFetch<AdminProfileResponse>(`/api/admin/profiles/${adminId}/id-card`, { method: 'DELETE' });
+}

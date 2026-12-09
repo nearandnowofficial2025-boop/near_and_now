@@ -31,6 +31,7 @@ import {
 } from '../../services/adminAuthService';
 import { UpdateAdminSchema } from '../../schemas/admin.schema';
 import { getCurrentAdmin } from '../../services/secureAdminAuth';
+import { AdminPersonalDetailsEditor } from '../../components/admin/AdminPersonalDetails';
 
 type FieldKey = 'full_name' | 'email' | 'password' | 'confirmPassword';
 type FieldErrors = Partial<Record<FieldKey, string>>;
@@ -558,6 +559,9 @@ const EditAdminPage = () => {
           </CardFooter>
         </Card>
       </form>
+
+      {/* Saved on its own, apart from the form above: none of it needs the account password. */}
+      {id && currentAdmin?.role === 'super_admin' ? <AdminPersonalDetailsEditor adminId={id} /> : null}
     </div>
   );
 };

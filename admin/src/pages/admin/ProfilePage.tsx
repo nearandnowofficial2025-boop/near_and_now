@@ -36,6 +36,7 @@ import {
   type Admin,
 } from '../../services/adminAuthService';
 import { cn } from '../../utils/cn';
+import { AdminPersonalDetailsView } from '../../components/admin/AdminPersonalDetails';
 import { formatDate, formatDateTime, humanize, timeAgo } from '../../utils/format';
 
 /** Row shape returned by the admin_sessions query below. */
@@ -348,6 +349,8 @@ const ProfilePage = () => {
           </div>
         </CardBody>
       </Card>
+
+      <AdminPersonalDetailsView adminId={admin.id} fullName={admin.full_name} email={admin.email} />
 
       <Card>
         <CardHeader
