@@ -47,6 +47,27 @@ export function looseUnit(unit: string): string {
   return m[1].startsWith('k') ? 'kg' : 'l';
 }
 
+/** The slug `categories.slug` generates from a name (migration 20261207030000_categories_slug). */
+export function categorySlug(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+}
+
+/**
+ * The existing category a typed one means: "grocery" or "Grocery " is
+ * "Grocery" (B42). Approving inserts the submission's category into
+ * `categories`, whose slug is unique, and only a clash on the exact name was
+ * allowed for; a name differing only in case or punctuation has the same slug
+ * and made the approval fail. A name with no existing match is kept as typed.
+ */
+export async function canonicalCategory(category: string): Promise<string> {
+  const { data, error } = await supabaseAdmin.from('categories').select('name').eq('slug', categorySlug(category)).maybeSingle();
+  if (error) {
+    console.warn('canonicalCategory: lookup failed, keeping the typed category', error);
+    return category;
+  }
+  return (data as { name?: string } | null)?.name ?? category;
+}
+
 function validateSubmissionFields(body: SubmitBody): { ok: true; fields: ValidatedFields } | { ok: false; error: string } {
   const name = typeof body.name === 'string' ? body.name.trim() : '';
   const category = typeof body.category === 'string' ? body.category.trim() : '';
@@ -57,6 +78,8 @@ function validateSubmissionFields(body: SubmitBody): { ok: true; fields: Validat
 
   if (!name) return { ok: false, error: 'Product name is required' };
   if (!category) return { ok: false, error: 'Category is required' };
+  // Its slug would be empty, and only one category can have that slug.
+  if (!categorySlug(category)) return { ok: false, error: 'Category must contain letters or numbers' };
   if (!imageUrl) return { ok: false, error: 'Product image is required' };
   if (!unit) return { ok: false, error: 'Unit is required' };
   if (!Number.isFinite(basePrice) || basePrice <= 0) return { ok: false, error: 'Enter a valid base (MRP) price' };
@@ -130,7 +153,10 @@ export async function submitProductSubmission(req: Request, res: Response) {
 
     // An inline photo goes to Storage; only its URL is stored (see
     // services/productImageStorage.ts for what the raw string broke).
-    const imageUrl = await storeInlineProductImage(validated.fields.image_url);
+    const [imageUrl, category] = await Promise.all([
+      storeInlineProductImage(validated.fields.image_url),
+      canonicalCategory(validated.fields.category),
+    ]);
 
     const { data, error } = await supabaseAdmin
       .from('product_submissions')
@@ -138,6 +164,7 @@ export async function submitProductSubmission(req: Request, res: Response) {
         store_id: storeId,
         submitted_by: shopkeeperId,
         ...validated.fields,
+        category,
         image_url: imageUrl,
       })
       .select()
@@ -268,11 +295,14 @@ export async function editProductSubmission(req: Request, res: Response) {
     // its card with it (it used to come back bare and show "Unknown store").
     // The console re-sends whatever image_url the row has, which is still an
     // inline photo on rows submitted before those moved to Storage.
-    const imageUrl = await storeInlineProductImage(validated.fields.image_url);
+    const [imageUrl, category] = await Promise.all([
+      storeInlineProductImage(validated.fields.image_url),
+      canonicalCategory(validated.fields.category),
+    ]);
 
     const { data, error } = await supabaseAdmin
       .from('product_submissions')
-      .update({ ...validated.fields, image_url: imageUrl, ...taxFields })
+      .update({ ...validated.fields, category, image_url: imageUrl, ...taxFields })
       .eq('id', id)
       .eq('status', 'pending')
       .select('*, stores(name)')
@@ -337,24 +367,34 @@ export async function reviewProductSubmission(req: Request, res: Response) {
       return res.status(400).json({ success: false, error: 'GST rate must be a valid number' });
     }
 
-    // review_product_submission copies image_url into master_products as-is.
-    // A row submitted before inline photos moved to Storage still holds one;
-    // move it now so the catalogue (and every checkout) gets a URL instead.
+    // review_product_submission copies image_url and category into
+    // master_products as-is. A row submitted before inline photos moved to
+    // Storage still holds one; move it now so the catalogue (and every
+    // checkout) gets a URL instead. And file it under the existing category
+    // its name means (B42): a category created since it was submitted, or a
+    // row from before submit did this, would otherwise fail the approval.
     if (status === 'approved') {
       const { data: pending } = await supabaseAdmin
         .from('product_submissions')
-        .select('image_url')
+        .select('image_url, category')
         .eq('id', id)
         .eq('status', 'pending')
         .maybeSingle();
-      if (pending && isInlineImage(pending.image_url)) {
-        const imageUrl = await storeInlineProductImage(pending.image_url);
-        const { error: imageErr } = await supabaseAdmin
-          .from('product_submissions')
-          .update({ image_url: imageUrl })
-          .eq('id', id)
-          .eq('status', 'pending');
-        if (imageErr) throw imageErr;
+      if (pending) {
+        const fix: Record<string, string> = {};
+        if (isInlineImage(pending.image_url)) fix.image_url = await storeInlineProductImage(pending.image_url);
+        if (typeof pending.category === 'string') {
+          const category = await canonicalCategory(pending.category);
+          if (category !== pending.category) fix.category = category;
+        }
+        if (Object.keys(fix).length) {
+          const { error: fixErr } = await supabaseAdmin
+            .from('product_submissions')
+            .update(fix)
+            .eq('id', id)
+            .eq('status', 'pending');
+          if (fixErr) throw fixErr;
+        }
       }
     }
 

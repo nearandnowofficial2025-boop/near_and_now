@@ -846,6 +846,15 @@ export async function adminSaveStoreVerificationDocument(req: Request, res: Resp
  * Multipart: bank_account_number, bank_ifsc_code, bank_branch_name,
  * bank_account_holder_name, payout_upi_id, `file` (passbook or cheque).
  */
+/** The fields that decide where a store's payouts go (storePayouts.service.ts fingerprints them). */
+const PAYOUT_ROUTING_LABEL: Record<string, string> = {
+  bank_account_number: 'account number',
+  bank_ifsc_code: 'IFSC',
+  bank_account_holder_name: 'account holder name',
+  payout_upi_id: 'UPI ID',
+};
+const PAYOUT_ROUTING_FIELDS = new Set(Object.keys(PAYOUT_ROUTING_LABEL));
+
 export async function adminSaveStoreBillingInfo(req: Request, res: Response) {
   const where = 'adminStores.adminSaveStoreBillingInfo';
   try {
@@ -875,7 +884,7 @@ export async function adminSaveStoreBillingInfo(req: Request, res: Response) {
 
     const { data: store, error: readError } = await selectStoreBillingRow(
       storeId,
-      'name, bank_account_number, bank_ifsc_code, bank_branch_name, bank_passbook_storage_path'
+      'name, is_approved, bank_account_number, bank_ifsc_code, bank_branch_name, bank_passbook_storage_path'
     );
     if (readError) return sendError(res, where, 'Could not load the store', readError, undefined, { success: false });
     if (!store) return res.status(404).json({ success: false, error: 'Store not found' });
@@ -924,6 +933,22 @@ export async function adminSaveStoreBillingInfo(req: Request, res: Response) {
 
     // Field names only: account numbers stay out of the activity log.
     await logAdminActivity(req, 'STORE_PAYOUT_DETAILS_SET', storeId, { store_name: store.name, fields: changed });
+
+    // Where a live store's money goes just changed, with no review step (B43):
+    // every admin's bell says who changed which fields, as for approvals (B30).
+    // Onboarding entries (store not approved yet) stay quiet.
+    const routing = changed.filter((c) => PAYOUT_ROUTING_FIELDS.has(c));
+    const actorAdminId = req.adminId;
+    if (store.is_approved === true && routing.length && actorAdminId) {
+      runInBackground('adminStores.adminSaveStoreBillingInfo.notifyAdmins', () =>
+        notificationService.notifyAdminsOfReviewAction({
+          actorAdminId,
+          category: 'store_payout_details',
+          action: 'changed',
+          entityLabel: `${store.name ?? storeId}: ${routing.map((c) => PAYOUT_ROUTING_LABEL[c]).join(', ')}`,
+        })
+      );
+    }
 
     res.json({ success: true, changed });
   } catch (error) {

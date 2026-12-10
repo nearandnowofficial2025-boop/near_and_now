@@ -3,7 +3,7 @@ import { randomInt } from 'crypto';
 import { fetchCandidateStores, fetchStoreStock, PLACEMENT_RADIUS_KM } from './storeAllocation.service.js';
 import { reverseGeocode, forwardGeocode } from './geocoding.service.js';
 import { resolveOrderLine, type OrderLineMaster } from '../utils/quantity.js';
-import { notificationService } from './notification.service.js';
+import { notificationService, releasePushTokenElsewhere } from './notification.service.js';
 import { AppError } from '../utils/httpError.js';
 import { runInBackground } from '../utils/background.js';
 import { isInlineImage } from './productImageStorage.js';
@@ -2132,6 +2132,8 @@ export class DatabaseService {
       .update({ expo_push_token: expoPushToken })
       .eq('id', customerId);
     if (error) throw error;
+    // This phone now belongs to this customer only (B44).
+    await releasePushTokenElsewhere('app_users', 'id', customerId, expoPushToken);
     return { success: true };
   }
 

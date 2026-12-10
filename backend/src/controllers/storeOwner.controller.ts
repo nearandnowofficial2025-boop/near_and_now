@@ -8,6 +8,7 @@ import { sendError } from '../utils/httpError.js';
 import { runInBackground } from '../utils/background.js';
 import { alertIfPincodeUnassigned } from '../services/loosePrices.service.js';
 import { selectStoreBillingRow } from '../utils/storeBilling.js';
+import { releasePushTokenElsewhere } from '../services/notification.service.js';
 import { createImageUploadUrl } from '../services/imageUploadUrls.js';
 import {
   ALLOWED_DOC_MIME_TYPES,
@@ -1762,6 +1763,9 @@ export async function registerPushToken(req: Request, res: Response) {
       console.error(`❌ registerPushToken: no store row updated for owner_id ${userId}`);
       return sendError(res, 'storeOwner.registerPushToken', 'Could not register push token', undefined, undefined, { success: false });
     }
+    // This phone now belongs to this owner's stores only (B44): another
+    // owner's stores keep sending their new-order alerts here otherwise.
+    await releasePushTokenElsewhere('stores', 'owner_id', userId, pushToken);
 
     res.json({ success: true });
   } catch (error) {

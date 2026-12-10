@@ -34,6 +34,36 @@ export const EXPO_PUSH_CHUNK_SIZE = 100;
 const EXPO_PUSH_MAX_ERRORS = 10;
 
 export type BatchPushRecipient = { token: string; staleTokenTarget?: StaleTokenTarget };
+
+/**
+ * A phone's push token belongs to whoever signed in on it last (B44). Each
+ * app saves its token on the account that signs in, and clears it at sign-out
+ * only while the session is still valid; after a session ran out (the app
+ * signs itself out without telling the server), or a sign-out that never
+ * reached the server, the previous account kept the token, so its order
+ * alerts went to the next person on that phone. Clears `token` from every
+ * other row of the same app's table. Never throws: the caller's own save
+ * already succeeded.
+ */
+export async function releasePushTokenElsewhere(
+  table: StaleTokenTarget['table'],
+  ownerColumn: string,
+  ownerValue: string,
+  token: unknown
+): Promise<void> {
+  // Only a real Expo token (the only kind ever pushed to) is matched elsewhere.
+  if (typeof token !== 'string' || !token.startsWith('ExponentPushToken')) return;
+  try {
+    const { error } = await supabaseAdmin
+      .from(table)
+      .update({ expo_push_token: null })
+      .eq('expo_push_token', token)
+      .neq(ownerColumn, ownerValue);
+    if (error) console.error(`releasePushTokenElsewhere(${table}) failed:`, error);
+  } catch (err) {
+    console.error(`releasePushTokenElsewhere(${table}) threw:`, err);
+  }
+}
 export type BatchPushResult = { sent: number; failed: number; errors: string[] };
 
 export class NotificationService {
@@ -50,7 +80,14 @@ export class NotificationService {
     body: string,
     data: object = {},
     sound: string = 'default',
-    staleTokenTarget?: StaleTokenTarget
+    staleTokenTarget?: StaleTokenTarget,
+    /**
+     * Android channel. On Android 8+ the channel, not `sound`, decides how a
+     * push sounds: on ORDER_ALERT_CHANNEL_ID it rings the order chime at full
+     * importance. null = the phone's standard channel, for notices that are
+     * not orders (B45), as notifyStoresGeneral already does.
+     */
+    channelId: string | null = ORDER_ALERT_CHANNEL_ID
   ) {
     if (!expoPushToken?.startsWith('ExponentPushToken')) return;
     try {
@@ -61,7 +98,7 @@ export class NotificationService {
           'Accept-encoding': 'gzip, deflate',
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ to: expoPushToken, sound, title, body, data, channelId: ORDER_ALERT_CHANNEL_ID }),
+        body: JSON.stringify({ to: expoPushToken, sound, title, body, data, ...(channelId ? { channelId } : {}) }),
       }, UPSTREAM_TIMEOUTS_MS.expoPush);
       const ticket = json?.data;
       if (ticket?.status === 'error') {
@@ -412,7 +449,7 @@ export class NotificationService {
       .maybeSingle();
 
     if (store?.expo_push_token) {
-      await this.sendExpoPush(store.expo_push_token, title, body, { type: 'support_reply' }, 'default', { table: 'stores', idColumn: 'id', idValue: storeId });
+      await this.sendExpoPush(store.expo_push_token, title, body, { type: 'support_reply' }, 'default', { table: 'stores', idColumn: 'id', idValue: storeId }, null);
     }
   }
 
@@ -495,7 +532,7 @@ export class NotificationService {
       .maybeSingle();
 
     if (store?.expo_push_token) {
-      await this.sendExpoPush(store.expo_push_token, title, body, { storeId, type: 'profile_change_reviewed' }, 'default', { table: 'stores', idColumn: 'id', idValue: storeId });
+      await this.sendExpoPush(store.expo_push_token, title, body, { storeId, type: 'profile_change_reviewed' }, 'default', { table: 'stores', idColumn: 'id', idValue: storeId }, null);
     }
   }
 
@@ -514,7 +551,7 @@ export class NotificationService {
       .maybeSingle();
 
     if (store?.expo_push_token) {
-      await this.sendExpoPush(store.expo_push_token, title, body, { storeId, type: 'product_submission_reviewed' }, 'default', { table: 'stores', idColumn: 'id', idValue: storeId });
+      await this.sendExpoPush(store.expo_push_token, title, body, { storeId, type: 'product_submission_reviewed' }, 'default', { table: 'stores', idColumn: 'id', idValue: storeId }, null);
     }
   }
 
@@ -539,7 +576,7 @@ export class NotificationService {
       .maybeSingle();
 
     if (partner?.expo_push_token) {
-      await this.sendExpoPush(partner.expo_push_token, title, body, { riderId, type: 'profile_change_reviewed' }, 'default', { table: 'delivery_partners', idColumn: 'user_id', idValue: riderId });
+      await this.sendExpoPush(partner.expo_push_token, title, body, { riderId, type: 'profile_change_reviewed' }, 'default', { table: 'delivery_partners', idColumn: 'user_id', idValue: riderId }, null);
     }
   }
 
@@ -566,7 +603,7 @@ export class NotificationService {
       .maybeSingle();
 
     if (partner?.expo_push_token) {
-      await this.sendExpoPush(partner.expo_push_token, title, body, { riderId, type: 'document_rejected' }, 'default', { table: 'delivery_partners', idColumn: 'user_id', idValue: riderId });
+      await this.sendExpoPush(partner.expo_push_token, title, body, { riderId, type: 'document_rejected' }, 'default', { table: 'delivery_partners', idColumn: 'user_id', idValue: riderId }, null);
     }
   }
 
@@ -583,8 +620,8 @@ export class NotificationService {
    */
   async notifyAdminsOfReviewAction(params: {
     actorAdminId: string;
-    category: 'store' | 'store_profile_change' | 'rider_profile_change' | 'store_verification_doc' | 'rider_verification_doc' | 'product_submission' | 'store_image' | 'rider_payout' | 'rider_cash_deposit' | 'store_payout' | 'store_payout_account';
-    action: 'approved' | 'rejected' | 'revoked' | 'paid' | 'received' | 'registered';
+    category: 'store' | 'store_profile_change' | 'rider_profile_change' | 'store_verification_doc' | 'rider_verification_doc' | 'product_submission' | 'store_image' | 'rider_payout' | 'rider_cash_deposit' | 'store_payout' | 'store_payout_account' | 'store_payout_details';
+    action: 'approved' | 'rejected' | 'revoked' | 'paid' | 'received' | 'registered' | 'changed';
     entityLabel: string;
     rejectionReason?: string | null;
   }) {
@@ -611,6 +648,7 @@ export class NotificationService {
       rider_cash_deposit: 'rider cash deposit',
       store_payout: 'store payout',
       store_payout_account: 'store payout bank account',
+      store_payout_details: 'store payout details',
     };
 
     const title = `${CATEGORY_LABEL[category]} ${action}`;
@@ -643,7 +681,7 @@ export class NotificationService {
       .maybeSingle();
 
     if (store?.expo_push_token) {
-      await this.sendExpoPush(store.expo_push_token, title, body, { storeId, type: 'store_approved' }, 'default', { table: 'stores', idColumn: 'id', idValue: storeId });
+      await this.sendExpoPush(store.expo_push_token, title, body, { storeId, type: 'store_approved' }, 'default', { table: 'stores', idColumn: 'id', idValue: storeId }, null);
     }
   }
 
@@ -660,7 +698,7 @@ export class NotificationService {
       .maybeSingle();
 
     if (partner?.expo_push_token) {
-      await this.sendExpoPush(partner.expo_push_token, title, body, { riderId, type: 'rider_approved' }, 'default', { table: 'delivery_partners', idColumn: 'user_id', idValue: riderId });
+      await this.sendExpoPush(partner.expo_push_token, title, body, { riderId, type: 'rider_approved' }, 'default', { table: 'delivery_partners', idColumn: 'user_id', idValue: riderId }, null);
     }
   }
 

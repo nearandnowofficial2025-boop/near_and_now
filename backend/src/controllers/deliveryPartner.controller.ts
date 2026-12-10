@@ -2,7 +2,7 @@ import { isShutdownActive } from '../services/contingency.service.js';
 import { Request, Response, NextFunction } from 'express';
 import crypto from 'crypto';
 import { supabaseAdmin } from '../config/database.js';
-import { notificationService } from '../services/notification.service.js';
+import { notificationService, releasePushTokenElsewhere } from '../services/notification.service.js';
 import { databaseService } from '../services/database.service.js';
 import { dispatchReadyOrdersToDriver, broadcastToNearbyDrivers } from './shopkeeper.controller.js';
 import { verifySignupTicket } from '../utils/signupTicket.js';
@@ -2241,6 +2241,8 @@ export class DeliveryPartnerController {
         console.error(`updatePushToken: no delivery_partners row updated for user_id ${req.riderId}`);
         return sendError(res, 'DeliveryPartnerController.updatePushToken', 'Could not save push token', undefined);
       }
+      // This phone now belongs to this rider only (B44).
+      await releasePushTokenElsewhere('delivery_partners', 'user_id', req.riderId!, expo_push_token);
 
       res.json({ success: true });
     } catch (err) {
