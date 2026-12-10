@@ -683,6 +683,21 @@ export async function applyPayoutUpdate(payout: any): Promise<PayoutBatch | null
   if (updateErr) throw updateErr;
   if (!updated?.length) return getBatch(batchId); // moved on concurrently; the later update wins
 
+  // A payout for a batch that was already cancelled (B41): an interrupted send
+  // reached RazorpayX after all, but too late for cancelBatch to find it. The
+  // batch's orders went back to the pool on cancel and may be paid again in a
+  // later batch, so an admin has to look. Told once: the first update that
+  // finds the batch without a payout id (later ones match it).
+  if (batch.status === 'cancelled' && !batch.razorpayx_payout_id && LIVE_PAYOUT_STATUSES.has(status)) {
+    console.error('CRITICAL [PAYOUTS] RazorpayX has a payout for a cancelled batch', { batchId, payoutId: payout.id, status });
+    await supabaseAdmin.from('admin_notifications').insert({
+      type: 'store_payout_review',
+      title: 'Payout sent for a cancelled batch',
+      message: `RazorpayX has payout ${payout.id} (${status}, ₹${Number(batch.amount).toFixed(2)}) for store ${batch.store_id}, but its batch ${batchId} was cancelled and its orders returned to the pool. Check they are not paid twice before sending that store's next payout.`,
+      data: { batch_id: batchId, store_id: batch.store_id, payout_id: payout.id, status },
+    });
+  }
+
   const moved = patch.status as PayoutBatch['status'] | undefined;
   if (moved === 'processed') {
     const { error: linesErr } = await supabaseAdmin
@@ -747,6 +762,31 @@ export async function listForAdmin() {
 
   const accountByStore = new Map(((accounts || []) as PayoutAccount[]).map((a) => [a.store_id, a]));
   const nameByStore = new Map(((stores || []) as StoreBank[]).map((s) => [s.id, s.name]));
+  // A store whose approval was taken back, or that was removed, drops out of
+  // the list above but can still be owed money and have a batch (B40). Its
+  // name and state are read separately, so the batch never shows as "—" and
+  // the Send dialog says who and where the money goes.
+  const stateByStore = new Map<string, 'approved' | 'not_approved' | 'removed'>(
+    [...nameByStore.keys()].map((id) => [id, 'approved'])
+  );
+  const otherIds = [...new Set(((batches || []) as PayoutBatch[]).map((b) => b.store_id))].filter((id) => !nameByStore.has(id));
+  if (otherIds.length) {
+    const { data: others, error: othersErr } = await supabaseAdmin
+      .from('stores')
+      .select('id, name, is_approved, deleted_at')
+      .in('id', otherIds);
+    if (othersErr) throw othersErr;
+    for (const s of (others || []) as Array<{ id: string; name: string | null; is_approved: boolean; deleted_at: string | null }>) {
+      nameByStore.set(s.id, s.name);
+      stateByStore.set(s.id, s.deleted_at ? 'removed' : s.is_approved ? 'approved' : 'not_approved');
+    }
+  }
+  const payoutTo = (storeId: string) => {
+    const a = accountByStore.get(storeId);
+    return a
+      ? { method: methodOf(a), account_last4: a.account_last4, ifsc: a.ifsc, upi_id: maskUpiId(a.vpa), status: a.validation_status }
+      : null;
+  };
   return {
     enabled: cfg.enabled,
     blocked_reason: payoutsBlockedReason(),
@@ -777,7 +817,13 @@ export async function listForAdmin() {
           : null,
       };
     }),
-    batches: ((batches || []) as PayoutBatch[]).map((b) => ({ ...b, store_name: nameByStore.get(b.store_id) ?? null })),
+    batches: ((batches || []) as PayoutBatch[]).map((b) => ({
+      ...b,
+      store_name: nameByStore.get(b.store_id) ?? null,
+      store_state: stateByStore.get(b.store_id) ?? null,
+      // Where a send would go: the store's registered account, masked.
+      payout_to: payoutTo(b.store_id),
+    })),
   };
 }
 

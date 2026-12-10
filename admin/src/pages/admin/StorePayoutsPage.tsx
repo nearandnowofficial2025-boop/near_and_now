@@ -65,14 +65,26 @@ interface StoreRow {
 const METHOD_LABEL: Record<PayoutMethod, string> = { bank_account: 'bank account', vpa: 'UPI ID' };
 
 /** "bank ••••9012 · SBIN0001234" or "UPI ra•••@okhdfcbank". */
-function accountLabel(a: NonNullable<StoreRow['account']>): string {
+function accountLabel(a: Pick<NonNullable<StoreRow['account']>, 'method' | 'account_last4' | 'ifsc' | 'upi_id'>): string {
   return a.method === 'vpa' ? `UPI ${a.upi_id ?? ''}` : `bank ••••${a.account_last4 ?? ''} · ${a.ifsc ?? ''}`;
 }
+
+/** Where a batch's store stands now; only 'approved' stores are in the list below. */
+type StoreState = 'approved' | 'not_approved' | 'removed';
+
+const STORE_STATE_NOTE: Record<Exclude<StoreState, 'approved'>, string> = {
+  not_approved: 'Store approval taken back',
+  removed: 'Store removed',
+};
 
 interface BatchRow {
   id: string;
   store_id: string;
   store_name: string | null;
+  /** Absent from an older backend. */
+  store_state?: StoreState | null;
+  /** The store's registered payout account, masked; where a send goes. Absent from an older backend. */
+  payout_to?: Pick<NonNullable<StoreRow['account']>, 'method' | 'account_last4' | 'ifsc' | 'upi_id' | 'status'> | null;
   amount: number | string;
   gross_amount: number | string;
   commission_amount: number | string;
@@ -230,7 +242,8 @@ const StorePayoutsPage = () => {
     });
 
   const sendBatch = async (b: BatchRow) => {
-    const account = data?.stores.find((s) => s.store_id === b.store_id)?.account;
+    const account = b.payout_to ?? data?.stores.find((s) => s.store_id === b.store_id)?.account;
+    const stateNote = b.store_state && b.store_state !== 'approved' ? STORE_STATE_NOTE[b.store_state] : null;
     const ok = await confirm({
       title: 'Send this payout?',
       message: (
@@ -241,6 +254,11 @@ const StorePayoutsPage = () => {
             {account ? <> ({accountLabel(account)})</> : null} for {formatNumber(b.line_count)} delivered order
             {b.line_count === 1 ? '' : 's'}, by {account?.method === 'vpa' ? 'UPI' : data?.config.mode ?? 'IMPS'}.
           </p>
+          {stateNote ? (
+            <p className="text-amber-700">
+              {stateNote}. It is still owed for these delivered orders; check before sending.
+            </p>
+          ) : null}
           <p className="text-gray-500">This sends real money from the RazorpayX account and cannot be undone here.</p>
         </div>
       ),
@@ -352,7 +370,12 @@ const StorePayoutsPage = () => {
               ) : (
                 batches.map((b) => (
                   <Tr key={b.id}>
-                    <Td className="font-medium text-gray-900">{b.store_name ?? '—'}</Td>
+                    <Td className="font-medium text-gray-900">
+                      {b.store_name ?? '—'}
+                      {b.store_state && b.store_state !== 'approved' ? (
+                        <div className="text-xs font-normal text-amber-700">{STORE_STATE_NOTE[b.store_state]}</div>
+                      ) : null}
+                    </Td>
                     <Td align="right" nowrap className="tabular-nums">
                       <div className="font-semibold text-gray-900">{formatCurrency(b.amount, { paise: true })}</div>
                       {Number(b.commission_amount) > 0 ? (
@@ -458,7 +481,7 @@ const StorePayoutsPage = () => {
                               {a.details_changed ? `${a.method === 'vpa' ? 'UPI ID' : 'Bank details'} changed` : ACCOUNT_BADGE[a.status].label}
                             </Badge>
                             {a.failure_reason && !a.details_changed ? <div className="mt-1 max-w-xs text-xs text-gray-500">{a.failure_reason}</div> : null}
-                            {a.name_accepted ? <div className="mt-1 text-xs text-gray-500">Bank name "{a.validated_name}" accepted by an admin</div> : null}
+                            {a.name_accepted ? <div className="mt-1 text-xs text-gray-500">Bank name &ldquo;{a.validated_name}&rdquo; accepted by an admin</div> : null}
                           </>
                         ) : (
                           <Badge tone="neutral">Not registered</Badge>

@@ -2,6 +2,7 @@ import { Request, Response } from 'express';
 import { supabaseAdmin } from '../config/database.js';
 import { sendError } from '../utils/httpError.js';
 import { generateTotpSecret, totpUri, verifyTotp } from '../utils/totp.js';
+import { superAdminGuard } from '../utils/superAdminGuard.js';
 
 /**
  * Two-step sign-in (TOTP) for admins. Optional per admin; see migration
@@ -146,6 +147,12 @@ export async function resetTwoFactorFor(req: Request, res: Response) {
   try {
     if (req.adminRole !== 'super_admin') return res.status(403).json({ success: false, error: 'Only a super admin can reset two-step sign-in for someone else.' });
     const targetId = req.params.id;
+    // Another super admin's two-step sign-in is reset only with that account's
+    // own password, as for changing its role, email or password (B32): with a
+    // hijacked super admin session alone, it could otherwise strip a second
+    // factor from every other super admin.
+    const refusal = await superAdminGuard(req, targetId, (req.body as { account_password?: unknown } | undefined)?.account_password, 'reset_2fa');
+    if (refusal) return res.status(refusal.status).json({ success: false, error: refusal.error, account_password_required: true });
     const { error } = await supabaseAdmin.from('admin_two_factor').delete().eq('admin_id', targetId);
     if (error) return sendError(res, 'adminTwoFactor.resetTwoFactorFor', 'Could not reset two-step sign-in', error, undefined, { success: false });
     await audit(req, 'ADMIN_2FA_RESET', 'A super admin reset two-step sign-in for another admin.', targetId);

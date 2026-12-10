@@ -6,6 +6,7 @@ import { supabaseAdmin } from '../config/database.js';
 import { sendError } from '../utils/httpError.js';
 import { ADMIN_ROLES } from '../utils/adminPermissions.js';
 import { markFieldLocationStopped } from './fieldPartners.controller.js';
+import { superAdminGuard } from '../utils/superAdminGuard.js';
 
 /**
  * Same strength rules already defined (but only ever enforced client-side,
@@ -29,49 +30,6 @@ function currentAdminToken(req: Request): string | undefined {
     (req.headers['x-admin-token'] as string | undefined)?.trim() ||
     (req.headers.authorization?.startsWith('Bearer ') ? req.headers.authorization.slice(7).trim() : undefined)
   );
-}
-
-/**
- * The check before one super admin deletes or changes another super admin's
- * account: the password of THAT account must be given and be right. Returns
- * null when the action may go ahead (the target is not a super admin, or the
- * password matched), else the refusal to send. A wrong password is written to
- * the security log.
- */
-async function superAdminGuard(
-  req: Request,
-  targetId: string,
-  accountPassword: unknown,
-  action: 'delete' | 'change'
-): Promise<{ status: number; error: string } | null> {
-  const { data: target, error } = await supabaseAdmin
-    .from('admins')
-    .select('email, role, password_hash')
-    .eq('id', targetId)
-    .maybeSingle();
-  if (error) return { status: 500, error: 'Could not check that admin account.' };
-  if (!target) return { status: 404, error: 'That admin account no longer exists.' };
-  if ((target as any).role !== 'super_admin') return null;
-
-  const verb = action === 'delete' ? 'delete' : 'change';
-  if (typeof accountPassword !== 'string' || accountPassword === '') {
-    return { status: 403, error: `This is a super admin account. To ${verb} it, enter that account's own password.` };
-  }
-  const ok = await bcrypt.compare(accountPassword, (target as any).password_hash);
-  if (ok) return null;
-
-  try {
-    await supabaseAdmin.from('security_events').insert({
-      event_type: 'SUPER_ADMIN_GUARD_FAILED',
-      severity: 'high',
-      description: `Wrong account password given to ${verb} super admin ${(target as any).email}`,
-      admin_id: req.adminId,
-      user_agent: (req.headers['user-agent'] as string | undefined) ?? null,
-    });
-  } catch (err) {
-    console.error('superAdminGuard: failed to record security event (non-blocking)', err);
-  }
-  return { status: 403, error: "That is not this account's password." };
 }
 
 export class AdminController {
