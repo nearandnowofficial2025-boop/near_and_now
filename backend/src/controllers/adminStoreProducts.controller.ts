@@ -44,25 +44,46 @@ async function notifyAdminAction(
   }
 }
 
+const LIST_PAGE = 1000;
+/** Far above any real store's range; only stops a runaway loop. */
+const LIST_MAX_ROWS = 100000;
+
 export async function listStoreProducts(req: Request, res: Response) {
   try {
     const { storeId } = req.params;
 
-    const { data, error } = await supabaseAdmin
-      .from('products')
-      .select(
-        'id, store_id, master_product_id, is_active, product_name, created_at, master_products(name, image_url, base_price, discounted_price, unit)'
-      )
-      .eq('store_id', storeId)
-      .is('deleted_at', null)
-      .order('created_at', { ascending: false });
+    // One read returns at most 1,000 rows, so a store carrying more is read a
+    // page at a time; otherwise the rest never showed, and "Add from catalog"
+    // offered items the store already had.
+    const data: any[] = [];
+    let error: any = null;
+    for (let from = 0; from < LIST_MAX_ROWS; from += LIST_PAGE) {
+      const page = await supabaseAdmin
+        .from('products')
+        .select(
+          'id, store_id, master_product_id, is_active, product_name, created_at, master_products(name, image_url, base_price, discounted_price, unit)'
+        )
+        .eq('store_id', storeId)
+        .is('deleted_at', null)
+        .order('created_at', { ascending: false })
+        // Tiebreaker: bulk-added rows share a created_at, and offset paging
+        // repeats or skips rows when the sort key ties.
+        .order('id', { ascending: true })
+        .range(from, from + LIST_PAGE - 1);
+      if (page.error) {
+        error = page.error;
+        break;
+      }
+      data.push(...(page.data ?? []));
+      if ((page.data ?? []).length < LIST_PAGE) break;
+    }
 
     if (error) {
       console.error('❌ listStoreProducts error:', error);
       return sendError(res, 'adminStoreProducts.listStoreProducts', 'Could not load the store products', error, undefined, { success: false });
     }
 
-    const products = (data || []).map((row: any) => ({
+    const products = data.map((row: any) => ({
       id: row.id,
       store_id: row.store_id,
       master_product_id: row.master_product_id,

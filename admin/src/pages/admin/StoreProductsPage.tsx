@@ -67,6 +67,51 @@ type RowAction = 'toggle' | 'remove';
 
 const PAGE_SIZE = 25;
 
+// "Add from catalog" reads the catalog from the server a page at a time: one
+// read returns at most 1,000 rows and the catalog holds tens of thousands, so
+// loading it whole in one request silently showed only the first 1,000.
+const CATALOG_READ_SIZE = 500;
+/** Keep reading until this many addable items are found, so a page is never mostly items the store already has. */
+const CATALOG_VISIBLE_TARGET = 50;
+/** At most this many reads per load; "Load more" continues from there. */
+const CATALOG_MAX_READS = 6;
+const CATALOG_SEARCH_DEBOUNCE_MS = 300;
+
+/**
+ * One load of active catalog items matching `term`, by name, starting at row
+ * `from`. Items in `excludeIds` still count towards `nextOffset` but not
+ * towards the target.
+ */
+async function readCatalog(
+  term: string,
+  from: number,
+  excludeIds: Set<string>
+): Promise<{ rows: MasterProductOption[]; nextOffset: number; hasMore: boolean }> {
+  const rows: MasterProductOption[] = [];
+  let offset = from;
+  let hasMore = true;
+  let visible = 0;
+  for (let read = 0; read < CATALOG_MAX_READS && hasMore && visible < CATALOG_VISIBLE_TARGET; read++) {
+    let query = getAdminClient()
+      .from('master_products')
+      .select('id, name, image_url, discounted_price, unit')
+      .eq('is_active', true);
+    if (term) query = query.ilike('name', `%${term}%`);
+    const { data, error } = await query
+      .order('name')
+      // Tiebreaker: offset paging repeats or skips rows when names tie.
+      .order('id', { ascending: true })
+      .range(offset, offset + CATALOG_READ_SIZE - 1);
+    if (error) throw error;
+    const batch = (data ?? []) as MasterProductOption[];
+    rows.push(...batch);
+    visible += batch.filter((r) => !excludeIds.has(r.id)).length;
+    offset += batch.length;
+    hasMore = batch.length === CATALOG_READ_SIZE;
+  }
+  return { rows, nextOffset: offset, hasMore };
+}
+
 // master_products prices are rupees with optional paise (step 0.01) — same
 // convention as ProductsPage: only show decimals when the value has any.
 const formatPrice = (price: number) => formatCurrency(price, { paise: !Number.isInteger(price) });
@@ -821,7 +866,16 @@ const AddFromCatalogPanel = ({
 }) => {
   const [catalog, setCatalog] = useState<MasterProductOption[]>([]);
   const [search, setSearch] = useState('');
+  // The search the catalog was last read for; trails `search` while typing.
+  const [term, setTerm] = useState('');
   const [loading, setLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [nextOffset, setNextOffset] = useState(0);
+  const [hasMore, setHasMore] = useState(false);
+  // Identifies the newest read, so a slower, older one cannot overwrite it.
+  const readRef = useRef(0);
+  const excludeIdsRef = useRef(excludeIds);
+  excludeIdsRef.current = excludeIds;
   const [addingId, setAddingId] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [addError, setAddError] = useState<string | null>(null);
@@ -846,37 +900,67 @@ const AddFromCatalogPanel = ({
   }, []);
 
   useEffect(() => {
-    let cancelled = false;
+    const next = search.trim();
+    if (next === term) return;
+    const timer = setTimeout(() => setTerm(next), CATALOG_SEARCH_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
+  }, [search, term]);
+
+  // A new search (or Retry) starts the list again from the first row.
+  useEffect(() => {
+    const read = ++readRef.current;
     (async () => {
       setLoading(true);
+      setLoadingMore(false);
       setLoadError(null);
       try {
-        const { data, error: fetchError } = await getAdminClient()
-          .from('master_products')
-          .select('id, name, image_url, discounted_price, unit')
-          .eq('is_active', true)
-          .order('name');
-        if (cancelled) return;
-        if (fetchError) throw fetchError;
-        setCatalog(data || []);
+        const result = await readCatalog(term, 0, excludeIdsRef.current);
+        if (read !== readRef.current) return;
+        setCatalog(result.rows);
+        setNextOffset(result.nextOffset);
+        setHasMore(result.hasMore);
       } catch (err) {
-        if (cancelled) return;
+        if (read !== readRef.current) return;
         console.error('Error fetching catalog:', err);
+        setCatalog([]);
+        setHasMore(false);
         setLoadError('Failed to load the catalog.');
       } finally {
-        if (!cancelled) setLoading(false);
+        if (read === readRef.current) setLoading(false);
       }
     })();
     return () => {
-      cancelled = true;
+      // Leaves any read still in flight stale.
+      readRef.current++;
     };
-  }, [attempt]);
+  }, [term, attempt]);
 
-  // Items the store already carries never show up here.
-  const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return catalog.filter((c) => !excludeIds.has(c.id) && (!q || c.name.toLowerCase().includes(q)));
-  }, [catalog, excludeIds, search]);
+  const handleLoadMore = async () => {
+    if (loading || loadingMore || !hasMore) return;
+    const read = ++readRef.current;
+    setLoadingMore(true);
+    setLoadError(null);
+    try {
+      const result = await readCatalog(term, nextOffset, excludeIdsRef.current);
+      if (read !== readRef.current) return;
+      setCatalog((prev) => {
+        const seen = new Set(prev.map((c) => c.id));
+        return [...prev, ...result.rows.filter((c) => !seen.has(c.id))];
+      });
+      setNextOffset(result.nextOffset);
+      setHasMore(result.hasMore);
+    } catch (err) {
+      if (read !== readRef.current) return;
+      console.error('Error fetching more of the catalog:', err);
+      setLoadError('Failed to load more of the catalog.');
+    } finally {
+      if (read === readRef.current) setLoadingMore(false);
+    }
+  };
+
+  // Items the store already carries never show up here. The search itself runs
+  // on the server; `term` trails the box by the debounce.
+  const filtered = useMemo(() => catalog.filter((c) => !excludeIds.has(c.id)), [catalog, excludeIds]);
 
   const handleAdd = async (item: MasterProductOption) => {
     if (addingId) return; // one add at a time; every Add button is disabled meanwhile
@@ -940,7 +1024,7 @@ const AddFromCatalogPanel = ({
           </Alert>
         )}
 
-        {(loading || !loadError) && (
+        {(loading || !loadError || catalog.length > 0) && (
           <ul className="max-h-[50vh] divide-y divide-gray-200 overflow-y-auto rounded-md border border-gray-200">
             {loading ? (
               Array.from({ length: 5 }, (_, i) => (
@@ -958,11 +1042,13 @@ const AddFromCatalogPanel = ({
                 <EmptyState
                   compact
                   icon={Package}
-                  title={search ? 'No matching catalog items' : 'Nothing left to add'}
+                  title={hasMore ? 'Nothing to add so far' : term ? 'No matching catalog items' : 'Nothing left to add'}
                   description={
-                    search
-                      ? 'Try a different product name.'
-                      : 'This store already carries every active catalog item.'
+                    hasMore
+                      ? 'This store already carries everything checked so far. Load more to keep looking.'
+                      : term
+                        ? 'Try a different product name.'
+                        : 'This store already carries every active catalog item.'
                   }
                 />
               </li>
@@ -988,6 +1074,17 @@ const AddFromCatalogPanel = ({
               ))
             )}
           </ul>
+        )}
+
+        {!loading && hasMore && (
+          <div className="flex items-center justify-between gap-3">
+            <p className="text-xs text-gray-500">
+              Showing the first {filtered.length.toLocaleString('en-IN')}. Search by name to narrow the list.
+            </p>
+            <Button variant="secondary" size="sm" loading={loadingMore} onClick={handleLoadMore}>
+              Load more
+            </Button>
+          </div>
         )}
       </div>
     </Modal>
