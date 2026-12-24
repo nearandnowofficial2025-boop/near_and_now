@@ -40,19 +40,74 @@ export function outsideRequest<T>(fn: () => T): T {
  */
 export const DB_CALL_TIMEOUT_MS = 20_000;
 
-function withDeadline(init: RequestInit | undefined): RequestInit {
-  const deadline = AbortSignal.timeout(DB_CALL_TIMEOUT_MS);
+/**
+ * Reads made while placing an order. One stalled read used to hold the order
+ * for the full 20 seconds and then fail it; normally they take well under a
+ * second. The first try is cut at 4 s and asked once more. Only GET/HEAD: a
+ * write (or an rpc, which is a POST) is never repeated here, because a call
+ * with no answer may still have been carried out.
+ */
+export const CHECKOUT_READ_TIMEOUTS_MS = [4_000, 6_000];
+
+const checkoutReads = new AsyncLocalStorage<boolean>();
+
+/** Runs `fn` with the checkout read deadlines above. */
+export function withCheckoutReads<T>(fn: () => T): T {
+  return checkoutReads.run(true, fn);
+}
+
+function withDeadline(init: RequestInit | undefined, timeoutMs: number = DB_CALL_TIMEOUT_MS): RequestInit {
+  const deadline = AbortSignal.timeout(timeoutMs);
   const signal = init?.signal ? AbortSignal.any([init.signal, deadline]) : deadline;
   return { ...init, signal };
 }
 
+function isRead(input: Parameters<typeof fetch>[0], init: RequestInit | undefined): boolean {
+  const method = init?.method ?? (input instanceof Request ? input.method : 'GET');
+  return method === 'GET' || method === 'HEAD';
+}
+
+/**
+ * supabase-js repeats a failed GET up to 3 more times unless the error is an
+ * AbortError. AbortSignal.timeout raises a TimeoutError, so a read that hit
+ * the 20 s deadline was silently asked again: 4 x 20 s plus the pauses, about
+ * 87 s for one stalled read, while the customer watched "Placing order". A
+ * deadline is final: hand it over as the AbortError the client respects.
+ */
+function finalError(err: unknown): Error {
+  const message = err instanceof Error ? err.message : String(err);
+  return Object.assign(new Error(message, { cause: err }), { name: 'AbortError' });
+}
+
+const isDeadline = (err: unknown) => (err as { name?: string } | null)?.name === 'TimeoutError';
+
+async function fetchDb(input: Parameters<typeof fetch>[0], init: RequestInit | undefined): Promise<Response> {
+  if (!checkoutReads.getStore() || !isRead(input, init)) {
+    try {
+      return await fetch(input, withDeadline(init));
+    } catch (err) {
+      throw isDeadline(err) ? finalError(err) : err;
+    }
+  }
+  try {
+    return await fetch(input, withDeadline(init, CHECKOUT_READ_TIMEOUTS_MS[0]));
+  } catch (err) {
+    if (init?.signal?.aborted) throw err; // the caller gave up, not the deadline
+    console.warn('[checkout] database read got no answer, asking again:', err instanceof Error ? err.message : err);
+    try {
+      return await fetch(input, withDeadline(init, CHECKOUT_READ_TIMEOUTS_MS[1]));
+    } catch (again) {
+      throw finalError(again);
+    }
+  }
+}
+
 export const instrumentedFetch: typeof fetch = async (input, init) => {
-  init = withDeadline(init);
   const stats = requestDbStats.getStore();
-  if (!stats) return fetch(input, init);
+  if (!stats) return fetchDb(input, init);
   const started = performance.now();
   try {
-    return await fetch(input, init);
+    return await fetchDb(input, init);
   } finally {
     stats.calls += 1;
     stats.ms += performance.now() - started;

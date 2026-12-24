@@ -13,11 +13,22 @@
       "config": {
         "maxDuration": 60
       }
+    },
+    {
+      "src": "api/checkout.ts",
+      "use": "@vercel/node",
+      "config": {
+        "maxDuration": 60
+      }
     }
   ],
   "routes": [
     {
       "handle": "filesystem"
+    },
+    {
+      "src": "/api/checkout/(.*)",
+      "dest": "/api/checkout.ts"
     },
     {
       "src": "/api/(.*)",

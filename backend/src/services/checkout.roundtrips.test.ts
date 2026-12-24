@@ -273,12 +273,12 @@ describe('placeCheckoutOrder', () => {
     expect(fake.on('rpc:attach_coupon_redemption')).toHaveLength(0);
   });
 
-  it('round trips: 8 sequential for a checkout with a coupon (was 11)', async () => {
-    // 8, not 7, since B19: the coupon is reserved before placing and the order attached after (the old
-    // post-placement record was one call, and always failed). Correct coupon limits cost one round trip.
+  it('round trips: 7 sequential for a checkout with a coupon (was 11)', async () => {
+    // B19: the coupon is reserved before placing and attached after. The attach goes out together with the
+    // payment snapshot (2026-12-24), so correct coupon limits no longer cost an extra round trip.
     const { fake, error } = await place([], ORDER, 15);
     expect(error).toBeNull();
-    expect(fake.roundTrips()).toBe(8);
+    expect(fake.roundTrips()).toBe(7);
     const reserve = fake.on('rpc:record_coupon_redemption_if_available')[0];
     expect(reserve.payload).toMatchObject({ p_coupon_id: 'cp1', p_order_id: null });
     expect(fake.on('rpc:attach_coupon_redemption')[0].payload).toMatchObject({ p_redemption_id: 'redemption-1', p_order_id: 'order-1' });

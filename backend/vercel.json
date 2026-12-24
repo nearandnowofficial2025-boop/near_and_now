@@ -10,9 +10,20 @@
       "config": {
         "maxDuration": 60
       }
+    },
+    {
+      "src": "src/checkoutServer.ts",
+      "use": "@vercel/node",
+      "config": {
+        "maxDuration": 60
+      }
     }
   ],
   "routes": [
+    {
+      "src": "/api/checkout/(.*)",
+      "dest": "src/checkoutServer.ts"
+    },
     {
       "src": "/(.*)",
       "dest": "src/server.ts"

@@ -30,6 +30,17 @@ export const CHECKOUT_PRICE_MISMATCH_MESSAGE =
 export const CHECKOUT_UPDATE_APP_MESSAGE =
   "A loose item in your cart costs more today. Please update the Near & Now app from the Play Store to see today's price, then place your order again.";
 
+/**
+ * The call that writes the order got no answer and the order is not there
+ * (yet): it may still be written. Not a failure to retry with a new order.
+ */
+export class OrderOutcomeUnknownError extends Error {
+  constructor() {
+    super('No answer from the database while placing the order');
+    this.name = 'OrderOutcomeUnknownError';
+  }
+}
+
 /** Same rules as auth verify-otp / frontend — match app_users.customers phone storage variants. */
 function customerPhoneLookupVariants(phone: string): string[] {
   const raw = String(phone).trim();
@@ -966,6 +977,8 @@ export class DatabaseService {
     appBuild?: number | null;
     /** An order another attempt at this same checkout already placed (utils/orderPlacementGuard.ts). */
     knownDuplicateOrderId?: string | null;
+    /** Runs once a NEW order exists, alongside the other after-placement writes. Must not throw. */
+    onPlaced?: (orderId: string) => Promise<void>;
   } = {}) {
     if (!isSupabaseServiceRoleConfigured) {
       throw new Error(
@@ -1360,7 +1373,7 @@ export class DatabaseService {
       couponReservationId = await this.reserveCoupon(appliedCouponId, orderData.user_id, trustedDiscountAmount);
     }
 
-    const { data: rpcResult, error: rpcError } = await supabaseAdmin.rpc('place_broadcast_order', {
+    const placement = await supabaseAdmin.rpc('place_broadcast_order', {
       p_customer_order: {
         customer_id: orderData.user_id,
         order_code: orderCode,
@@ -1400,21 +1413,38 @@ export class DatabaseService {
       p_offers: offers,
     });
 
-    if (rpcError || !rpcResult) {
+    let rpcResult: unknown = placement.data;
+    const rpcError = placement.error;
+    // Status 0 = no answer at all; 502-504 = a gateway gave up waiting. Either
+    // way the order may have been written, so look for it by its order code
+    // (unique) before calling this a failure: a retry would place it twice.
+    if (rpcError && (placement.status === 0 || (placement.status >= 502 && placement.status <= 504))) {
+      const { data: written } = await supabaseAdmin
+        .from('customer_orders')
+        .select('id, placed_at')
+        .eq('order_code', orderCode)
+        .maybeSingle();
+      if (!written) throw new OrderOutcomeUnknownError();
+      rpcResult = written;
+    }
+
+    if (!rpcResult) {
       if (couponReservationId) await this.releaseCouponReservation(couponReservationId);
       throw new Error(rpcError?.message || 'Failed to create order');
     }
     const orderId: string = (rpcResult as { id: string }).id;
     const placedAt: string | undefined = (rpcResult as { placed_at?: string }).placed_at;
 
-    if (couponReservationId) {
+    // The order exists. What is left doesn't depend on each other, so it goes out together.
+    const attachCoupon = async () => {
+      if (!couponReservationId) return;
       // The order is placed: a failure here is logged, never undone (the reservation stays counted).
       const { error: attachErr } = await supabaseAdmin.rpc('attach_coupon_redemption', {
         p_redemption_id: couponReservationId,
         p_order_id: orderId,
       });
       if (attachErr) console.error('[COUPON] could not attach the redemption to its order', { couponReservationId, orderId, error: attachErr });
-    }
+    };
 
     // Notify each shopkeeper a new order is waiting. Previously this call only
     // existed on the legacy, unused /api/orders/create path (orders.controller.ts) —
@@ -1439,14 +1469,18 @@ export class DatabaseService {
 
     // Keep customer_payments in sync from the moment order is created.
     // Do not block checkout if this mirror write fails (schema may be mid-migration).
-    try {
-      await this.upsertCustomerPaymentSnapshot({
-        customer_order_id: orderId,
-        status: 'pending'
-      });
-    } catch (e) {
-      console.error('Failed to upsert initial customer_payments snapshot:', e);
-    }
+    const snapshotPayment = async () => {
+      try {
+        await this.upsertCustomerPaymentSnapshot({
+          customer_order_id: orderId,
+          status: 'pending'
+        });
+      } catch (e) {
+        console.error('Failed to upsert initial customer_payments snapshot:', e);
+      }
+    };
+    // allSettled: the order is placed, so nothing here may turn it into a failure.
+    await Promise.allSettled([attachCoupon(), snapshotPayment(), client.onPlaced?.(orderId)]);
 
     return {
       id: orderId,
