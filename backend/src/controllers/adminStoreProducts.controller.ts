@@ -222,7 +222,10 @@ export async function removeStoreProduct(req: Request, res: Response) {
 
     const { data, error } = await supabaseAdmin
       .from('products')
-      .update({ deleted_at: new Date().toISOString() })
+      // Off as well: customer app builds up to 13 filter on is_active only, so a
+      // removed row left active stayed on sale and failed at checkout. Adding the
+      // product back (addStoreProduct) turns it on again.
+      .update({ deleted_at: new Date().toISOString(), is_active: false })
       .eq('id', productId)
       .eq('store_id', storeId)
       .select('id, product_name')
