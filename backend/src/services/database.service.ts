@@ -977,6 +977,8 @@ export class DatabaseService {
     appBuild?: number | null;
     /** An order another attempt at this same checkout already placed (utils/orderPlacementGuard.ts). */
     knownDuplicateOrderId?: string | null;
+    /** An earlier attempt at this same checkout started then and may have placed the order (utils/orderPlacementGuard.ts). */
+    unfinishedSince?: string;
     /** Runs once a NEW order exists, alongside the other after-placement writes. Must not throw. */
     onPlaced?: (orderId: string) => Promise<void>;
   } = {}) {
@@ -988,6 +990,55 @@ export class DatabaseService {
 
     let items = orderData.items;
     if (!items?.length) throw new Error('No items in order');
+
+    /** The answer for an order that already exists: the same shape as for a new one. */
+    const asPlaced = (row: any) => ({
+      id: row.id,
+      user_id: orderData.user_id,
+      customer_name: orderData.customer_name,
+      customer_email: orderData.customer_email,
+      customer_phone: orderData.customer_phone,
+      order_status: 'placed',
+      payment_status: row.payment_status ?? 'pending',
+      payment_method: orderData.payment_method,
+      order_total: row.total_amount,
+      subtotal: row.subtotal_amount,
+      delivery_fee: row.delivery_fee,
+      discount_amount: row.discount_amount,
+      items,
+      items_count: items.length,
+      shipping_address: orderData.shipping_address,
+      gstin: row.gstin,
+      gstin_business_name: row.gstin_business_name,
+      receiver_name: row.receiver_name,
+      receiver_phone: row.receiver_phone,
+      receiver_address: row.receiver_address,
+      tip_amount: row.tip_amount,
+      created_at: row.created_at,
+      order_number: row.order_code
+    });
+
+    // A repeat of a checkout that may already have its order: answer with that order before checking anything else.
+    // Checked against today's cart, the order's own coupon counted as "already used" and its own items as out of
+    // stock, so the customer was told it failed. A cancelled order does not count: a new one is placed.
+    if (client.knownDuplicateOrderId || client.unfinishedSince) {
+      const own = supabaseAdmin
+        .from('customer_orders')
+        .select('*')
+        .eq('customer_id', orderData.user_id)
+        .neq('status', 'order_cancelled');
+      const { data: earlier, error: earlierError } = await (client.knownDuplicateOrderId
+        ? own.eq('id', client.knownDuplicateOrderId).maybeSingle()
+        : own
+            .eq('total_amount', orderData.order_total)
+            .gte('created_at', client.unfinishedSince!)
+            .order('created_at', { ascending: false })
+            .limit(1)
+            .maybeSingle());
+      // Never place a second order because the first could not be read.
+      if (earlierError) throw new OrderOutcomeUnknownError();
+      if (earlier) return asPlaced(earlier);
+    }
 
     // Email verification gate disabled for now — email is captured (mandatory) at signup
     // but not verified. Re-enable by uncommenting this block once verification is needed again.
@@ -1204,33 +1255,24 @@ export class DatabaseService {
     // The idempotency read further down needs only values known by now, so
     // it runs alongside the coupon validation instead of after it; its result
     // is still only used at its original point.
-    const dedupeWindowStart = new Date(Date.now() - 30_000).toISOString();
+    // Reaches back to an earlier attempt at this checkout that never reported how it ended.
+    const dedupeWindowStart = client.unfinishedSince ?? new Date(Date.now() - 30_000).toISOString();
     // Never hand back a cancelled order as the "duplicate": a customer who
     // cancelled (or whose abandoned online payment was auto-cancelled) and
     // immediately re-orders the same cart would otherwise get the dead
     // order's id back and nothing new would be placed. (2026-10-04 audit)
     const recentDuplicateP = settled(
-      client.knownDuplicateOrderId
-        ? // The placement guard already knows which order this checkout produced: answer with that one,
-          // however long ago it was placed. A cancelled one does not count, as below.
-          supabaseAdmin
-            .from('customer_orders')
-            .select('*')
-            .eq('id', client.knownDuplicateOrderId)
-            .eq('customer_id', orderData.user_id)
-            .neq('status', 'order_cancelled')
-            .maybeSingle()
-        : supabaseAdmin
-            .from('customer_orders')
-            .select('*')
-            .eq('customer_id', orderData.user_id)
-            .eq('total_amount', orderData.order_total)
-            .eq('subtotal_amount', trustedSubtotal)
-            .neq('status', 'order_cancelled')
-            .gte('created_at', dedupeWindowStart)
-            .order('created_at', { ascending: false })
-            .limit(1)
-            .maybeSingle()
+      supabaseAdmin
+        .from('customer_orders')
+        .select('*')
+        .eq('customer_id', orderData.user_id)
+        .eq('total_amount', orderData.order_total)
+        .eq('subtotal_amount', trustedSubtotal)
+        .neq('status', 'order_cancelled')
+        .gte('created_at', dedupeWindowStart)
+        .order('created_at', { ascending: false })
+        .limit(1)
+        .maybeSingle()
     );
 
     let trustedDiscountAmount = 0;
@@ -1316,37 +1358,13 @@ export class DatabaseService {
 
     // Idempotency guard: a fast double-tap on "Place Order" (or a client retry
     // after a slow/dropped response) can otherwise create two identical orders.
-    // No idempotency key is sent by any client today, so this checks for an
+    // Older apps and the website send no idempotency key, so this checks for an
     // equivalent order (same customer, same total, same item count) placed in
     // the last 30 seconds and returns that instead of inserting a new one.
     // (read issued above, alongside the coupon validation)
     const { data: recentDuplicate } = await take(duplicateLookup);
     if (recentDuplicate) {
-      return {
-        id: recentDuplicate.id,
-        user_id: orderData.user_id,
-        customer_name: orderData.customer_name,
-        customer_email: orderData.customer_email,
-        customer_phone: orderData.customer_phone,
-        order_status: 'placed',
-        payment_status: recentDuplicate.payment_status ?? 'pending',
-        payment_method: orderData.payment_method,
-        order_total: recentDuplicate.total_amount,
-        subtotal: recentDuplicate.subtotal_amount,
-        delivery_fee: recentDuplicate.delivery_fee,
-        discount_amount: recentDuplicate.discount_amount,
-        items,
-        items_count: items.length,
-        shipping_address: orderData.shipping_address,
-        gstin: recentDuplicate.gstin,
-        gstin_business_name: recentDuplicate.gstin_business_name,
-        receiver_name: recentDuplicate.receiver_name,
-        receiver_phone: recentDuplicate.receiver_phone,
-        receiver_address: recentDuplicate.receiver_address,
-        tip_amount: recentDuplicate.tip_amount,
-        created_at: recentDuplicate.created_at,
-        order_number: recentDuplicate.order_code
-      };
+      return asPlaced(recentDuplicate);
     }
 
     // The lines, with no store yet: a store's products row, store_orders row

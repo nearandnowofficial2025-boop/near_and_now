@@ -13,10 +13,18 @@ import { supabaseAdmin } from '../config/database.js';
  * If the claims table is not there yet (migration not applied) or the
  * database errors, the guard reports 'unavailable' and checkout proceeds as it
  * did before: an order is never refused because the guard is broken.
+ *
+ * How long a checkout is remembered (migration 20261225000000): 24 hours when
+ * the app names it with an Idempotency-Key, 2 minutes when only the cart is
+ * known (the same cart again later is a new order).
  */
 
 export type Claim =
-  | { state: 'claimed' }
+  /**
+   * `unfinishedSince`: when an earlier attempt at this same checkout started, if it never reported how it ended (its
+   * answer was lost, or its request died). It may have placed the order, so look for one before placing another.
+   */
+  | { state: 'claimed'; unfinishedSince?: string }
   | { state: 'held'; orderId: string | null }
   | { state: 'unavailable' };
 
@@ -38,9 +46,15 @@ export async function claimOrderPlacement(customerId: string, key: string): Prom
   try {
     const { data, error } = await supabaseAdmin.rpc('claim_order_placement', { p_customer_id: customerId, p_claim_key: key });
     if (error) throw error;
-    const row = (Array.isArray(data) ? data[0] : data) as { out_claimed: boolean; out_order_id: string | null } | null;
+    const row = (Array.isArray(data) ? data[0] : data) as {
+      out_claimed: boolean;
+      out_order_id: string | null;
+      /** Missing until migration 20261225000000 is applied. */
+      out_unfinished_since?: string | null;
+    } | null;
     if (!row) return { state: 'unavailable' };
-    return row.out_claimed ? { state: 'claimed' } : { state: 'held', orderId: row.out_order_id ?? null };
+    if (!row.out_claimed) return { state: 'held', orderId: row.out_order_id ?? null };
+    return row.out_unfinished_since ? { state: 'claimed', unfinishedSince: row.out_unfinished_since } : { state: 'claimed' };
   } catch (err) {
     console.warn('[orderPlacementGuard] claim unavailable, placing without it:', err instanceof Error ? err.message : err);
     return { state: 'unavailable' };

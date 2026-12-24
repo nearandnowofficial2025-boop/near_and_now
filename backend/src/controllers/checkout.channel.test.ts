@@ -28,11 +28,13 @@ const BODY = {
 };
 
 /** A small in-memory database: the claims table and customer_orders behave like the real ones. */
-function database(placeOrder?: (write: () => Result) => Result | Promise<Result>) {
+function database(placeOrder?: ((write: () => Result) => Result | Promise<Result>) | null, override?: (c: Call) => Result | undefined) {
   const claims = new Map<string, string | null>();
   const orders: Array<{ id: string; order_code: string; customer_id: string }> = [];
   let code = 0;
   const responder = (c: Call): Result | undefined => {
+    const special = override?.(c);
+    if (special) return special;
     const arg = c.payload as Record<string, any>;
     const eq = (col: string) => c.filters.find(([m, k]) => m === 'eq' && k === col)?.[2];
     switch (c.table) {
@@ -146,6 +148,59 @@ describe('no answer while the order is being written', () => {
     const db = database(() => ({ data: null, error: { message: 'NO_STORES', code: 'P0001' }, status: 400 }) as Result);
     await call('co-refused-1');
     expect(db.claims.has('key:co-refused-1')).toBe(false);
+  });
+});
+
+describe('paying again after an answer was lost', () => {
+  const EARLIER = { id: 'order-earlier', order_code: 'NN-9', customer_id: CUSTOMER, total_amount: 95, subtotal_amount: 80, payment_status: 'pending' };
+  const SINCE = '2026-12-25T09:58:00+00:00';
+  const takeover = (c: Call) => (c.table === 'rpc:claim_order_placement' ? ok([{ out_claimed: true, out_order_id: null, out_unfinished_since: SINCE }]) : undefined);
+  const heldBy = (c: Call) => (c.table === 'rpc:claim_order_placement' ? ok([{ out_claimed: false, out_order_id: EARLIER.id }]) : undefined);
+  /** The first attempt used the customer's only go at this coupon. */
+  const couponUsed = (c: Call) =>
+    c.table === 'coupons' ? ok([{ id: 'cp1', code: 'ONCE', is_active: true, valid_from: '2026-01-01T00:00:00Z', valid_until: null, min_order_value: 0, usage_limit: null, usage_count: 1, per_user_limit: 1, coupon_type: 'flat', discount_value: 10 }]) :
+    c.table === 'coupon_redemptions' ? ok([{ id: 'r1' }]) : undefined;
+  const pay = async (extra: Record<string, unknown> = {}) => {
+    vi.spyOn(contingency, 'isShutdownActive').mockResolvedValue(false);
+    const res = mockRes();
+    await placeCheckout({ body: { ...structuredClone(BODY), ...extra }, headers: { 'idempotency-key': 'co-again-1' }, customerId: CUSTOMER } as unknown as Request, res as never);
+    return res;
+  };
+
+  it('finds the order the unfinished attempt wrote, instead of placing another', async () => {
+    const db = database(null, (c) => takeover(c) ?? couponUsed(c) ?? (c.table === 'customer_orders' ? ok([EARLIER]) : undefined));
+    const res = await pay({ coupon_id: 'cp1' });
+    expect(res.statusCode).toBe(201);
+    expect(res.body).toMatchObject({ id: EARLIER.id, order_number: 'NN-9' });
+    expect(db.fake.on('rpc:place_broadcast_order')).toHaveLength(0);
+    expect(db.claims.get('key:co-again-1')).toBe(EARLIER.id);
+    expect(db.fake.on('customer_orders')[0].filters).toEqual(expect.arrayContaining([
+      ['eq', 'customer_id', CUSTOMER], ['eq', 'total_amount', 95], ['gte', 'created_at', SINCE], ['neq', 'status', 'order_cancelled'],
+    ]));
+  });
+
+  it('places the order when the unfinished attempt wrote none', async () => {
+    const db = database(null, takeover);
+    const res = await pay();
+    expect(res.statusCode).toBe(201);
+    expect(db.orders).toHaveLength(1);
+  });
+
+  it('does not place a second order when the first cannot be looked up', async () => {
+    const db = database(null, (c) => takeover(c) ?? (c.table === 'customer_orders' ? { data: null, error: { message: 'timed out' } } : undefined));
+    const res = await pay();
+    expect(res.statusCode).toBe(409);
+    expect(res.body).toMatchObject({ code: 'ORDER_IN_PROGRESS' });
+    expect(db.fake.on('rpc:place_broadcast_order')).toHaveLength(0);
+    expect(db.fake.on('order_placement_claims', 'delete')).toHaveLength(0);
+  });
+
+  it("answers with the order already placed, not 'You have already used this coupon'", async () => {
+    const db = database(null, (c) => heldBy(c) ?? couponUsed(c) ?? (c.table === 'customer_orders' ? ok([EARLIER]) : undefined));
+    const res = await pay({ coupon_id: 'cp1' });
+    expect(res.statusCode).toBe(201);
+    expect(res.body).toMatchObject({ id: EARLIER.id });
+    expect(db.fake.on('rpc:place_broadcast_order')).toHaveLength(0);
   });
 });
 

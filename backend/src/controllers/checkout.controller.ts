@@ -114,20 +114,22 @@ export async function placeCheckout(req: Request, res: Response) {
       recordedOrderId = orderId;
     };
     try {
-      order = await databaseService.placeCheckoutOrder(body, { ...client, onPlaced });
+      const unfinishedSince = claim.state === 'claimed' ? claim.unfinishedSince : undefined;
+      order = await databaseService.placeCheckoutOrder(body, { ...client, onPlaced, ...(unfinishedSince ? { unfinishedSince } : {}) });
     } catch (placeError) {
       // The order may still be written: keep the claim, so a retry waits for it instead of placing another.
-      if (placeError instanceof OrderOutcomeUnknownError) {
-        console.error('[placeCheckout] no answer while writing the order; claim kept', { customerId });
-        return res.status(409).json({ error: ORDER_IN_PROGRESS_MESSAGE, code: 'ORDER_IN_PROGRESS' });
-      }
-      if (claim.state === 'claimed') await releaseOrderPlacement(customerId, claimKey);
+      if (claim.state === 'claimed' && !(placeError instanceof OrderOutcomeUnknownError)) await releaseOrderPlacement(customerId, claimKey);
       throw placeError;
     }
-    // Not a new order (the 30-second duplicate check answered): record that one.
+    // Not a new order (an earlier one answered): record that one.
     if (claim.state === 'claimed' && recordedOrderId !== order.id) await completeOrderPlacement(customerId, claimKey, order.id);
     res.status(201).json(order);
   } catch (error: unknown) {
+    // Not a failure: the order may exist, so the app must not say "Order failed".
+    if (error instanceof OrderOutcomeUnknownError) {
+      console.error('[placeCheckout] the database did not say whether the order exists; claim kept', { customerId: req.customerId });
+      return res.status(409).json({ error: ORDER_IN_PROGRESS_MESSAGE, code: 'ORDER_IN_PROGRESS' });
+    }
     console.error('Error placing checkout order:', error);
     const msg = error instanceof Error ? error.message : 'Failed to place order';
     // Prices moved under the cart: a 4xx, so every app shows the message
