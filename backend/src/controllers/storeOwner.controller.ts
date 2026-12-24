@@ -366,6 +366,8 @@ export async function updateProductActiveState(req: Request, res: Response) {
       .from('products')
       .update({ is_active, updated_at: new Date().toISOString() })
       .eq('id', productId)
+      // A stale list must not put a removed product back on sale.
+      .is('deleted_at', null)
       .select();
 
     if (error) {
