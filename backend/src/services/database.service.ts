@@ -30,6 +30,14 @@ export const CHECKOUT_PRICE_MISMATCH_MESSAGE =
 export const CHECKOUT_UPDATE_APP_MESSAGE =
   "A loose item in your cart costs more today. Please update the Near & Now app from the Play Store to see today's price, then place your order again.";
 
+/** Items in the cart that cannot be bought (delisted, or sold by no open shop nearby): asking again won't help. */
+export class ItemsUnavailableError extends Error {
+  constructor(message: string, readonly productIds: string[]) {
+    super(message);
+    this.name = 'ItemsUnavailableError';
+  }
+}
+
 /**
  * The call that writes the order got no answer and the order is not there
  * (yet): it may still be written. Not a failure to retry with a new order.
@@ -1176,12 +1184,18 @@ export class DatabaseService {
       masterById.set(row.id, (regionPrice != null ? { ...row, discounted_price: regionPrice } : row) as OrderLineMaster);
     }
 
+    const idOf = (it: (typeof items)[number]) => (it.product_id || it.id) as string;
+    const delisted = items.filter((it) => !masterById.has(idOf(it)));
+    if (delisted.length > 0) {
+      throw new ItemsUnavailableError(
+        delisted.length === 1
+          ? `Product "${delisted[0].name}" is not available.`
+          : `Product(s) not available: ${delisted.map((it) => it.name).join(', ')}`,
+        delisted.map(idOf)
+      );
+    }
     items = items.map((it) => {
-      const masterId = it.product_id || it.id;
-      const master = masterId ? masterById.get(masterId) : undefined;
-      if (!master) {
-        throw new Error(`Product "${it.name}" is not available.`);
-      }
+      const master = masterById.get(idOf(it))!;
       // Price, quantity and, for a loose item bought by the piece, the
       // "pc (~180 g)" unit all come from the catalogue row, never the request.
       const line = resolveOrderLine(master, it, it.name);
@@ -1200,8 +1214,9 @@ export class DatabaseService {
       !candidateStores.some((s) => storeStock.stock.get(s.id)?.has(masterOf(it)))
     );
     if (unplacedItems.length > 0) {
-      throw new Error(
-        `Product(s) not available from any store near you: ${unplacedItems.map((i) => i.name).join(', ')}`
+      throw new ItemsUnavailableError(
+        `Product(s) not available from any store near you: ${unplacedItems.map((i) => i.name).join(', ')}`,
+        unplacedItems.map(masterOf)
       );
     }
     const offers = candidateStores

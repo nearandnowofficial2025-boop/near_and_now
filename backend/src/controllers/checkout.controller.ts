@@ -5,6 +5,7 @@ import {
   databaseService,
   CHECKOUT_PRICE_MISMATCH_MESSAGE,
   CHECKOUT_UPDATE_APP_MESSAGE,
+  ItemsUnavailableError,
   OrderOutcomeUnknownError,
 } from '../services/database.service.js';
 import { AppError } from '../utils/httpError.js';
@@ -129,6 +130,12 @@ export async function placeCheckout(req: Request, res: Response) {
     if (error instanceof OrderOutcomeUnknownError) {
       console.error('[placeCheckout] the database did not say whether the order exists; claim kept', { customerId: req.customerId });
       return res.status(409).json({ error: ORDER_IN_PROGRESS_MESSAGE, code: 'ORDER_IN_PROGRESS' });
+    }
+    // A normal refusal, not a fault (a warning, so it stays out of the error feed). The app needs the ids to offer to
+    // take exactly these items out of the cart (B52).
+    if (error instanceof ItemsUnavailableError) {
+      console.warn('[placeCheckout] refused:', error.message);
+      return res.status(400).json({ error: error.message, code: 'ITEMS_UNAVAILABLE', product_ids: error.productIds });
     }
     console.error('Error placing checkout order:', error);
     const msg = error instanceof Error ? error.message : 'Failed to place order';

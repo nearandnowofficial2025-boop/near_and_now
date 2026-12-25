@@ -118,6 +118,36 @@ describe('two channels, one order', () => {
   });
 });
 
+describe('B52: an item that cannot be bought is named to the app', () => {
+  const GONE = '00000000-0000-4000-8000-000000000002';
+  const GONE_TOO = '00000000-0000-4000-8000-000000000003';
+  const add = (...ids: string[]) => ({ ...BODY, items: [...BODY.items, ...ids.map((id) => ({ product_id: id, name: `Rice ${id.slice(-1)}`, price: 40, quantity: 1 }))] });
+  const master = (id: string, is_active = true) => ({ id, discounted_price: 40, is_loose: false, is_active });
+
+  it('sold by no open shop nearby: 400 with a code and exactly those ids, and no order', async () => {
+    const db = database(null, (c) => (c.table === 'master_products' ? ok([master(PRODUCT), master(GONE)]) : undefined));
+    await serve([checkoutApp], async ([lane]) => {
+      const res = await post(`${lane}/api/checkout/place`, 'co-gone-item-1', add(GONE));
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({
+        error: 'Product(s) not available from any store near you: Rice 2',
+        code: 'ITEMS_UNAVAILABLE',
+        product_ids: [GONE],
+      });
+    });
+    expect(db.orders).toHaveLength(0);
+  });
+
+  it('taken off the catalogue: every such item is named, not only the first', async () => {
+    database(null, (c) => (c.table === 'master_products' ? ok([master(PRODUCT), master(GONE, false)]) : undefined));
+    await serve([checkoutApp], async ([lane]) => {
+      const res = await post(`${lane}/api/checkout/place`, 'co-gone-item-2', add(GONE, GONE_TOO));
+      expect(res.status).toBe(400);
+      expect(await res.json()).toMatchObject({ code: 'ITEMS_UNAVAILABLE', product_ids: [GONE, GONE_TOO], error: 'Product(s) not available: Rice 2, Rice 3' });
+    });
+  });
+});
+
 describe('no answer while the order is being written', () => {
   const noAnswer = { data: null, error: { message: 'AbortError: timed out', code: '' }, status: 0 } as Result;
   const call = async (key: string) => {

@@ -11,6 +11,8 @@ import { sendError } from '../utils/httpError.js';
 import { runInBackground } from '../utils/background.js';
 import { runLooseDailyJobs } from '../services/loosePrices.service.js';
 import { isPastPickup } from '../utils/orderStages.js';
+import { billAfterDroppedLines } from '../utils/codBill.js';
+import { stableUuid } from '../utils/stableId.js';
 
 declare module 'express' {
   interface Request {
@@ -1001,7 +1003,22 @@ async function flagUnresolvableItemsForRefund(orderId: string, itemIds: string[]
   // refunded_amount. Compare-and-swap on the current total so a concurrent
   // order addition (which adds to total_amount) is never overwritten.
   let codBillReduced = false;
-  if (order?.payment_method === 'cod' && refundAmount > 0) {
+  let takenOffBill = refundAmount;
+  // B51: when these were the last items, the order is about to be cancelled (settleOrderAfterReallocation). Its bill
+  // stays as it was: reduced, a cancelled order read "Total ₹15", the fees of an order that never happened.
+  let nothingLeft = false;
+  if (order?.payment_method === 'cod') {
+    const { data: itemsLeft, error: itemsLeftErr } = await supabaseAdmin
+      .from('order_items')
+      .select('id')
+      .eq('customer_order_id', orderId)
+      .neq('item_status', 'unavailable')
+      .limit(1);
+    // Unknown: reduce the bill, so nobody is asked to pay for a dropped item.
+    if (itemsLeftErr) console.error('flagUnresolvableItemsForRefund: could not read what is left of the order:', itemsLeftErr, { orderId });
+    else nothingLeft = !itemsLeft?.length;
+  }
+  if (order?.payment_method === 'cod' && refundAmount > 0 && !nothingLeft) {
     for (let attempt = 0; attempt < 3 && !codBillReduced; attempt++) {
       const { data: current } = attempt === 0
         ? { data: order }
@@ -1010,15 +1027,24 @@ async function flagUnresolvableItemsForRefund(orderId: string, itemIds: string[]
       const oldTotal = Number((current as any).total_amount) || 0;
       const oldSubtotal = Number((current as any).subtotal_amount) || 0;
       const oldDiscount = Math.max(0, Number((current as any).discount_amount) || 0);
+      const { data: paidAddOns, error: addOnsErr } = await supabaseAdmin
+        .from('order_addition_requests')
+        .select('subtotal_amount')
+        .eq('customer_order_id', orderId)
+        .eq('status', 'paid');
+      if (addOnsErr) console.error('flagUnresolvableItemsForRefund: could not read paid add-ons (rounding the whole bill):', addOnsErr, { orderId });
+      const paidOnline = ((paidAddOns || []) as Array<{ subtotal_amount: number | string }>).reduce((sum, a) => sum + (Number(a.subtotal_amount) || 0), 0);
+      const bill = billAfterDroppedLines({ total: oldTotal, subtotal: oldSubtotal, discount: oldDiscount }, grossAmount, discountGivenBack, paidOnline);
       // subtotal - discount + fees = total stays true: the subtotal loses the
       // lines' full price, the discount loses their share of the coupon, and
-      // the total loses the difference (what the customer would have paid).
+      // the total loses the difference (what the customer would have paid),
+      // rounded to whole rupees of cash as at checkout (B50).
       const { data: swapped, error: swapErr } = await supabaseAdmin
         .from('customer_orders')
         .update({
-          total_amount: Math.max(0, Math.round((oldTotal - refundAmount) * 100) / 100),
-          subtotal_amount: Math.max(0, Math.round((oldSubtotal - grossAmount) * 100) / 100),
-          discount_amount: Math.max(0, Math.round((oldDiscount - discountGivenBack) * 100) / 100),
+          total_amount: bill.total,
+          subtotal_amount: bill.subtotal,
+          discount_amount: bill.discount,
         })
         .eq('id', orderId)
         .eq('total_amount', oldTotal)
@@ -1028,12 +1054,13 @@ async function flagUnresolvableItemsForRefund(orderId: string, itemIds: string[]
         break;
       }
       codBillReduced = !!swapped?.length;
+      if (codBillReduced) takenOffBill = oldTotal - bill.total;
     }
     if (codBillReduced) {
       const { error: historyErr } = await supabaseAdmin.from('order_status_history').insert({
         customer_order_id: orderId,
         status: (await supabaseAdmin.from('customer_orders').select('status').eq('id', orderId).maybeSingle()).data?.status ?? 'pending_at_store',
-        notes: `₹${refundAmount.toFixed(2)} removed from the bill — ${lineItems.length} item(s) unavailable at every nearby store`,
+        notes: `₹${takenOffBill.toFixed(2)} removed from the bill — ${lineItems.length} item(s) unavailable at every nearby store`,
       });
       if (historyErr) console.error('flagUnresolvableItemsForRefund: history insert failed:', historyErr, { orderId });
     } else {
@@ -1057,7 +1084,7 @@ async function flagUnresolvableItemsForRefund(orderId: string, itemIds: string[]
     message: isRefundEligible
       ? `Order ${order?.order_code || orderId}: ${writtenOffIds.length} item(s) unavailable at every store within ${REALLOCATION_MAX_RADIUS_KM}km. ₹${refundAmount.toFixed(2)} needs a refund.`
       : order?.payment_method === 'cod'
-        ? `Order ${order?.order_code || orderId}: ${writtenOffIds.length} item(s) unavailable at every store within ${REALLOCATION_MAX_RADIUS_KM}km. Cash on delivery — ${codBillReduced ? `₹${refundAmount.toFixed(2)} was taken off the bill` : `the bill could NOT be reduced automatically; collect ₹${refundAmount.toFixed(2)} less`}.`
+        ? `Order ${order?.order_code || orderId}: ${writtenOffIds.length} item(s) unavailable at every store within ${REALLOCATION_MAX_RADIUS_KM}km. Cash on delivery — ${nothingLeft ? 'nothing is left of the order, so there is nothing to collect' : codBillReduced ? `₹${takenOffBill.toFixed(2)} was taken off the bill` : `the bill could NOT be reduced automatically; collect ₹${refundAmount.toFixed(2)} less`}.`
         : `Order ${order?.order_code || orderId}: ${writtenOffIds.length} item(s) unavailable at every store within ${REALLOCATION_MAX_RADIUS_KM}km. Order was paid by ${order?.payment_method || 'unknown method'} — no refund to process.`,
     data: {
       order_id: orderId,
@@ -1793,8 +1820,10 @@ export const WAITING_FOR_RIDER_ALERT_TYPE = 'order_waiting_for_rider';
  * told; the customer saw "finding a delivery partner" the whole time. Each
  * waiting order now raises one admin notification at 5 minutes and one at 15,
  * counted from its latest "ready for pickup" (a rider releasing it starts a new
- * wait). Already-sent alerts are looked up first, so a sweep running every
- * minute (or on two instances) does not repeat them. Returns how many it sent.
+ * wait). Already-sent alerts are looked up first, so the next sweep does not
+ * repeat them; two sweeps at the same moment both find nothing, so each alert
+ * also has a fixed id and the database keeps only the first (B53). Returns how
+ * many it sent.
  */
 export async function alertOrdersWaitingForRider(orderIds: string[], now = Date.now()): Promise<number> {
   if (!orderIds.length) return 0;
@@ -1835,15 +1864,19 @@ export async function alertOrdersWaitingForRider(orderIds: string[], now = Date.
   const rows = fresh.map((d) => {
     const label = codeOf.get(d.orderId) ? `#${codeOf.get(d.orderId)}` : d.orderId.slice(0, 8);
     return {
+      id: stableUuid(WAITING_FOR_RIDER_ALERT_TYPE, d.orderId, d.readyAt, d.minutes),
       type: WAITING_FOR_RIDER_ALERT_TYPE,
       title: d.minutes >= 15 ? `Order ${label} still has no rider` : `Order ${label} is waiting for a rider`,
       message: `Ready for pickup for ${d.minutes} minutes and no rider has taken it. Call a rider near the store, assign one, or cancel the order.`,
       data: { order_id: d.orderId, order_code: codeOf.get(d.orderId) ?? null, ready_at: d.readyAt, minutes: d.minutes },
     };
   });
-  const { error: insertErr } = await supabaseAdmin.from('admin_notifications').insert(rows);
+  const { data: added, error: insertErr } = await supabaseAdmin
+    .from('admin_notifications')
+    .upsert(rows, { onConflict: 'id', ignoreDuplicates: true })
+    .select('id');
   if (insertErr) throw insertErr;
-  return rows.length;
+  return added?.length ?? 0;
 }
 
 const UNPAID_ORDER_TTL_MS = 15 * 60 * 1000; // 15 minutes

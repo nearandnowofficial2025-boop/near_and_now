@@ -423,6 +423,60 @@ describe('reallocateMissingItems', () => {
     expect(fake.on('admin_notifications', 'insert')[0].payload).toMatchObject({ data: { refund_amount: 45, cod_bill_reduced: true } });
   });
 
+  /** A cash order (₹2,681.10 of items, ₹15 fees) with a ₹2,504.10 item nobody has; `left` = items still on the order. */
+  const cashOrder = (left: Array<{ id: string }> | null, accepted: boolean) =>
+    installFakeSupabase(supabaseAdmin, (c) => {
+      if (c.table === 'rpc:finalize_order_if_ready') return ok(false);
+      if (c.table === 'customer_orders' && c.columns?.includes('delivery_latitude')) {
+        return ok({ status: 'pending_at_store', order_code: 'NN1', delivery_latitude: KOLKATA.lat, delivery_longitude: KOLKATA.lng });
+      }
+      if (c.table === 'customer_orders' && c.op === 'select' && c.columns?.includes('refunded_amount')) {
+        return ok({ order_code: 'NN1', razorpay_payment_id: null, payment_method: 'cod', payment_status: 'pending', total_amount: 2696, subtotal_amount: 2681.1, discount_amount: 0, refunded_amount: 0 });
+      }
+      if (c.table === 'customer_orders' && c.op === 'update') return ok([{ id: 'o1' }]);
+      if (c.table === 'customer_orders' && c.op === 'select') return ok({ status: 'pending_at_store' });
+      if (c.table === 'order_items' && c.op === 'select' && hasFilter(c, 'eq', 'customer_order_id', 'o1')) {
+        return left ? ok(left) : fail('connection reset');
+      }
+      if (c.table === 'order_items' && c.columns === 'id, product_id, master_product_id') return ok([{ id: 'i1', product_id: 'p-old-1' }]);
+      if (c.table === 'order_items' && c.op === 'select') return ok([{ id: 'i1' }]);
+      if (c.table === 'order_items' && c.op === 'update') return ok([{ id: 'i1', product_name: 'Ghee', unit_price: 2504.1, quantity: 1 }]);
+      if (c.table === 'products') return ok([{ id: 'p-old-1', master_product_id: 'm1' }]);
+      if (c.table === 'order_store_allocations') return ok(accepted ? [{ store_id: 's-old', status: 'accepted', accepted_item_ids: ['i0'] }] : []);
+      if (c.table === 'stores') return ok([]);
+      return undefined;
+    });
+  const billOf = (fake: ReturnType<typeof installFakeSupabase>) =>
+    fake.on('customer_orders', 'update').find((u) => 'total_amount' in (u.payload as object))?.payload;
+
+  it('B50: the cash bill stays in whole rupees after an item is dropped', async () => {
+    const fake = cashOrder([{ id: 'i0' }], true);
+    await reallocateMissingItems('o1', ['i1']);
+    expect(billOf(fake)).toEqual({ total_amount: 192, subtotal_amount: 177, discount_amount: 0 });
+    // The history and the admin are told what really came off the bill.
+    expect(fake.on('order_status_history', 'insert')[0].payload).toMatchObject({ notes: expect.stringContaining('₹2504.00 removed from the bill') });
+    expect((fake.on('admin_notifications', 'insert')[0].payload as { message: string }).message).toContain('₹2504.00 was taken off the bill');
+  });
+
+  it('B51: when no shop takes anything, the order is cancelled with its bill as it was, not as "Total ₹15"', async () => {
+    const cancel = vi.spyOn(databaseService, 'cancelOrder').mockResolvedValue(undefined as never);
+    const fake = cashOrder([], false);
+    await reallocateMissingItems('o1', ['i1']);
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(billOf(fake)).toBeUndefined();
+    const left = fake.on('order_items', 'select').find((c) => hasFilter(c, 'eq', 'customer_order_id', 'o1'))!;
+    expect(hasFilter(left, 'neq', 'item_status', 'unavailable')).toBe(true);
+    const { message } = fake.on('admin_notifications', 'insert')[0].payload as { message: string };
+    expect(message).toContain('nothing to collect');
+    expect(message).not.toContain('could NOT');
+  });
+
+  it('B51: if it cannot tell what is left, it still takes the item off the bill', async () => {
+    const fake = cashOrder(null, true);
+    await reallocateMissingItems('o1', ['i1']);
+    expect(billOf(fake)).toMatchObject({ total_amount: 192 });
+  });
+
   it('on an online-paid order, leaves the total alone (the admin refund flow reconciles it)', async () => {
     const fake = setup({
       waiting: [{ id: 'i1', product_id: 'p-old-1' }],

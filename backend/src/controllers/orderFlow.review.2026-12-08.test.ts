@@ -185,9 +185,15 @@ describe('B26: orders ready with no rider are raised with the admins', () => {
   const minsAgo = (m: number) => new Date(NOW - m * 60_000).toISOString();
 
   function world(history: Array<{ customer_order_id: string; created_at: string }>, sent: Array<Record<string, unknown>> = []) {
+    const stored = new Set<string>(); // the primary key: one row per id
     return installFakeSupabase(supabaseAdmin, (c: Call) => {
       if (c.table === 'order_status_history') return ok(history);
       if (c.table === 'admin_notifications' && c.op === 'select') return ok(sent.map((data) => ({ data })));
+      if (c.table === 'admin_notifications' && c.op === 'upsert') {
+        const added = (c.payload as Array<{ id: string }>).filter((r) => !stored.has(r.id));
+        added.forEach((r) => stored.add(r.id));
+        return ok(added.map(({ id }) => ({ id })));
+      }
       if (c.table === 'customer_orders') return ok([{ id: 'o1', order_code: 'NN1' }, { id: 'o2', order_code: 'NN2' }]);
       return undefined;
     });
@@ -205,7 +211,7 @@ describe('B26: orders ready with no rider are raised with the admins', () => {
       { customer_order_id: 'o1', created_at: minsAgo(6) },
     ]);
     expect(await alertOrdersWaitingForRider(['o1'], NOW)).toBe(1);
-    const [insert] = fake.on('admin_notifications', 'insert');
+    const [insert] = fake.on('admin_notifications', 'upsert');
     expect(insert.payload).toEqual([
       expect.objectContaining({
         type: WAITING_FOR_RIDER_ALERT_TYPE,
@@ -220,11 +226,24 @@ describe('B26: orders ready with no rider are raised with the admins', () => {
     const fiveSent = { order_id: 'o1', ready_at: minsAgo(16), minutes: 5 };
     const fake = world(history, [fiveSent]);
     expect(await alertOrdersWaitingForRider(['o1'], NOW)).toBe(1);
-    expect((fake.on('admin_notifications', 'insert')[0].payload as Array<{ title: string }>)[0].title).toBe('Order #NN1 still has no rider');
+    expect((fake.on('admin_notifications', 'upsert')[0].payload as Array<{ title: string }>)[0].title).toBe('Order #NN1 still has no rider');
 
     const again = world(history, [fiveSent, { ...fiveSent, minutes: 15 }]);
     expect(await alertOrdersWaitingForRider(['o1'], NOW)).toBe(0);
-    expect(again.on('admin_notifications', 'insert')).toHaveLength(0);
+    expect(again.on('admin_notifications').filter((c) => c.op !== 'select')).toHaveLength(0);
+  });
+
+  it('B53: two sweeps at the same moment raise it once', async () => {
+    const fake = world([
+      { customer_order_id: 'o1', created_at: minsAgo(6) },
+      { customer_order_id: 'o2', created_at: minsAgo(6) },
+    ]);
+    const sent = await Promise.all([alertOrdersWaitingForRider(['o1', 'o2'], NOW), alertOrdersWaitingForRider(['o1', 'o2'], NOW)]);
+    expect(sent.sort()).toEqual([0, 2]); // one sweep raises both orders, the other neither
+    const [a, b] = fake.on('admin_notifications', 'upsert').map((c) => (c.payload as Array<{ id: string }>).map((r) => r.id));
+    expect(a).toEqual(b);
+    expect(new Set(a).size).toBe(2);
+    expect(a[0]).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
   });
 });
 
