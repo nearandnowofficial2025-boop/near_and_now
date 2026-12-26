@@ -21,7 +21,8 @@ exports[`getOrderTracking (GET /api/tracking/orders/:id) > returns the same payl
     }
    ]
   }
- ]
+ ],
+ "unassigned_items": []
 }"
 `;
 
@@ -47,7 +48,8 @@ exports[`getOrderTrackingFull (GET /api/tracking/orders/:id/full) > returns the 
      }
     ]
    }
-  ]
+  ],
+  "unassigned_items": []
  },
  "statusHistory": [
   {

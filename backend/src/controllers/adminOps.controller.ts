@@ -113,12 +113,11 @@ export async function getOrderDetail(req: Request, res: Response) {
 
     const [stores, items, rider, riderAt] = await Promise.all([
       storeIds.length ? supabaseAdmin.from('stores').select('id, name, phone, address, latitude, longitude').in('id', storeIds) : Promise.resolve({ data: [] as any[] }),
-      storeOrderRows.length
-        ? supabaseAdmin
-            .from('order_items')
-            .select('id, store_order_id, product_name, unit, unit_price, quantity, item_status')
-            .in('store_order_id', storeOrderRows.map((s: any) => s.id))
-        : Promise.resolve({ data: [] as any[] }),
+      // By order, not by store: a line has no store until a shop accepts it, nor after it is dropped (B54).
+      supabaseAdmin
+        .from('order_items')
+        .select('id, store_order_id, product_name, unit, unit_price, quantity, item_status')
+        .eq('customer_order_id', id),
       riderId ? supabaseAdmin.from('delivery_partners').select('user_id, name, phone, vehicle_type, vehicle_number, is_online').eq('user_id', riderId).maybeSingle() : Promise.resolve({ data: null }),
       riderId ? supabaseAdmin.from('driver_locations').select('latitude, longitude, updated_at').eq('delivery_partner_id', riderId).maybeSingle() : Promise.resolve({ data: null }),
     ]);
@@ -126,6 +125,7 @@ export async function getOrderDetail(req: Request, res: Response) {
     const storeById = new Map((stores.data ?? []).map((s: any) => [s.id, s]));
     const total = Number(order.total_amount) || 0;
     const refunded = Number(order.refunded_amount) || 0;
+    const toItem = (i: any) => ({ name: i.product_name, unit: i.unit ?? null, price: Number(i.unit_price) || 0, quantity: Number(i.quantity) || 0, status: i.item_status ?? null });
 
     res.json({
       success: true,
@@ -171,11 +171,10 @@ export async function getOrderDetail(req: Request, res: Response) {
           lng: s?.longitude != null ? Number(s.longitude) : null,
           status: so.status,
           subtotal: Number(so.subtotal_amount) || 0,
-          items: (items.data ?? [])
-            .filter((i: any) => i.store_order_id === so.id)
-            .map((i: any) => ({ name: i.product_name, unit: i.unit ?? null, price: Number(i.unit_price) || 0, quantity: Number(i.quantity) || 0, status: i.item_status ?? null })),
+          items: (items.data ?? []).filter((i: any) => i.store_order_id === so.id).map(toItem),
         };
       }),
+      unassigned_items: (items.data ?? []).filter((i: any) => !i.store_order_id).map(toItem),
       rider: rider.data
         ? {
             id: rider.data.user_id,

@@ -8,6 +8,7 @@ import { AppError } from '../utils/httpError.js';
 import { runInBackground } from '../utils/background.js';
 import { isInlineImage } from './productImageStorage.js';
 import { istDateString } from '../utils/istDate.js';
+import { CUSTOMER_ORDER_SELECT, UNASSIGNED_ONLY, withAllOrderLines } from '../utils/orderLines.js';
 import { getLoosePricesNear } from './loosePrices.service.js';
 import { addToRefunded, claimRefund, releaseRefundClaim } from './refundLedger.js';
 import type {
@@ -349,13 +350,8 @@ export class DatabaseService {
     // 2026-09-01 during a cross-app audit.
     let query = supabaseAdmin
       .from('customer_orders')
-      .select(`
-        *,
-        store_orders (
-          *,
-          order_items (*)
-        )
-      `)
+      .select(CUSTOMER_ORDER_SELECT)
+      .is(...UNASSIGNED_ONLY)
       .eq('customer_id', customerId);
     if (opts.activeOnly) query = query.not('status', 'in', '(order_delivered,order_cancelled)');
     const { data, error } = await query
@@ -363,19 +359,14 @@ export class DatabaseService {
       .limit(200);
 
     if (error) throw error;
-    return data;
+    return ((data ?? []) as any[]).map(withAllOrderLines);
   }
 
   async getOrderById(orderId: string) {
     const { data, error } = await supabaseAdmin
       .from('customer_orders')
-      .select(`
-        *,
-        store_orders (
-          *,
-          order_items (*)
-        )
-      `)
+      .select(CUSTOMER_ORDER_SELECT)
+      .is(...UNASSIGNED_ONLY)
       .eq('id', orderId)
       // maybeSingle(), not single() — single() throws when zero rows match,
       // which turned "order not found" (an expected, everyday case) into a
@@ -383,7 +374,7 @@ export class DatabaseService {
       .maybeSingle();
 
     if (error) throw error;
-    return data;
+    return withAllOrderLines(data as any);
   }
 
   /**
@@ -2539,16 +2530,11 @@ export class DatabaseService {
     // returned, unless that read came back with this customer's order.
     // The allocation result is captured rather than allowed to reject, so a
     // failure there surfaces exactly as before: only when it is needed.
-    const [{ data, error }, allocations] = await Promise.all([
+    const [{ data: row, error }, allocations] = await Promise.all([
       supabaseAdmin
         .from('customer_orders')
-        .select(`
-        *,
-        store_orders (
-          *,
-          order_items (*)
-        )
-      `)
+        .select(CUSTOMER_ORDER_SELECT)
+        .is(...UNASSIGNED_ONLY)
         .eq('id', orderId)
         .eq('customer_id', customerId)
         .maybeSingle(),
@@ -2565,11 +2551,13 @@ export class DatabaseService {
       console.error('Error fetching order tracking:', error);
       return null;
     }
+    const data = row as any;
     if (data?.store_orders?.length) {
       if (allocations.result === undefined) throw allocations.thrown;
       data.store_orders = this.filterOutRejectedStoreOrders(data.store_orders, allocations.result);
     }
-    return data;
+    // After the filter: an order left with no store shows its lines without one.
+    return withAllOrderLines(data);
   }
 
   /**

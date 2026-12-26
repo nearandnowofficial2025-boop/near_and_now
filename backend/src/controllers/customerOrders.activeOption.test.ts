@@ -18,6 +18,9 @@ const ROWS = [
   { id: 'o1', customer_id: 'c1', status: 'order_cancelled', placed_at: '2026-10-03T10:00:00Z', store_orders: [] },
 ];
 
+/** What the customer gets for them: the same rows, plus the (here empty) list of lines no shop holds (B54). */
+const SENT = ROWS.map((r) => ({ ...r, unassigned_items: [] }));
+
 function responder(c: Call): Result | undefined {
   if (c.table !== 'customer_orders') return undefined;
   const notIn = c.filters.find(([m, col, op]) => m === 'not' && col === 'status' && op === 'in');
@@ -33,15 +36,18 @@ async function call(query: Record<string, string>, customerId = 'c1') {
 }
 
 describe('GET /api/orders/customer/:customerId', () => {
-  it('without ?active: same query and payload as before', async () => {
+  it('without ?active: the full history', async () => {
     const { res, q } = await call({});
-    expect(res.body).toEqual(ROWS);
+    expect(res.body).toEqual(SENT);
     expect(q.filters).toEqual([
+      ['is', 'unassigned_items.store_order_id', null],
       ['eq', 'customer_id', 'c1'],
       ['order', 'placed_at', { ascending: false }],
       ['limit', 200],
     ]);
-    expect(q.columns!.replace(/\s+/g, ' ').trim()).toBe('*, store_orders ( *, order_items (*) )');
+    expect(q.columns!.replace(/\s+/g, ' ').trim()).toBe(
+      '*, store_orders ( *, order_items (*) ), unassigned_items:order_items!order_items_customer_order_id_fkey (*)'
+    );
   });
 
   it('other customers are still refused', async () => {
@@ -53,8 +59,9 @@ describe('GET /api/orders/customer/:customerId', () => {
 
   it('?active=true: same row shape, only orders that are not delivered or cancelled', async () => {
     const { res, q } = await call({ active: 'true' });
-    expect(res.body).toEqual([ROWS[0]]);
+    expect(res.body).toEqual([SENT[0]]);
     expect(q.filters).toEqual([
+      ['is', 'unassigned_items.store_order_id', null],
       ['eq', 'customer_id', 'c1'],
       ['not', 'status', 'in', '(order_delivered,order_cancelled)'],
       ['order', 'placed_at', { ascending: false }],
@@ -64,6 +71,6 @@ describe('GET /api/orders/customer/:customerId', () => {
 
   it('any other ?active value is ignored (full history)', async () => {
     const { res } = await call({ active: 'yes' });
-    expect(res.body).toEqual(ROWS);
+    expect(res.body).toEqual(SENT);
   });
 });

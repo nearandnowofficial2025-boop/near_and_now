@@ -1075,7 +1075,8 @@ export class DeliveryPartnerController {
       const { data: items } = await supabaseAdmin
         .from('order_items')
         .select('product_name, quantity, unit')
-        .eq('customer_order_id', orderId);
+        .eq('customer_order_id', orderId)
+        .neq('item_status', 'unavailable'); // dropped items are not picked up
 
       res.json({
         success: true,

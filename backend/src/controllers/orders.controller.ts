@@ -440,10 +440,19 @@ export class OrdersController {
         .from('customer_orders')
         .update({ status, updated_at: new Date().toISOString() })
         .eq('id', orderId)
+        // Only while the order is still where the checks above saw it: a customer's cancellation (or the rider's
+        // "delivered") landing in between used to be overwritten, bringing a cancelled order back (B57).
+        .eq('status', existing.status)
         .select()
-        .single();
+        .maybeSingle();
 
       if (error) throw error;
+      if (!data) {
+        return res.status(409).json({
+          error: 'This order changed while you were updating it. Refresh and check its status before trying again.',
+          code: 'ORDER_CHANGED',
+        });
+      }
 
       // A store that declined its part has its row closed as 'order_cancelled';
       // the blanket write must not march it through the later statuses.
